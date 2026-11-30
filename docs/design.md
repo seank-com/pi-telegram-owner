@@ -21,6 +21,7 @@ Pi lifecycle hooks. The major responsibilities are:
 | [`index.ts`](../src/index.ts) | Starts and stops resources, serializes bridge operations, dispatches Pi turns and connects delivery to lifecycle events. |
 | [`runtime.ts`](../src/runtime.ts) | Validates configuration, owns the poller lock, calls Telegram and manages polling, typing and ephemeral activity. |
 | [`core.ts`](../src/core.ts), [`work.ts`](../src/work.ts) | Classify updates, append/recover the private transport journal and track queues, tasks, dependencies and delivery outcomes. |
+| [`telegram-split.ts`](../src/telegram-split.ts) | Port Telegram Desktop's long-message cut rule, choose the joiner between split parts and render message entities as Markdown. |
 | [`commands.ts`](../src/commands.ts), [`selectors.ts`](../src/selectors.ts) | Own shared menu/help metadata, parse ordinary commands and implement local model/thinking pickers without model turns. `index.ts` executes ordinary commands. |
 | [`preferences.ts`](../src/preferences.ts) | Merge the current model/thinking defaults into Pi's public project settings file and publish the replacement atomically. |
 | [`group-runtime.ts`](../src/group-runtime.ts), [`endpoint.ts`](../src/endpoint.ts), [`group-tools.ts`](../src/group-tools.ts) | Coordinate group membership, routing, elections and peer delivery; accept local work and expose group tools. |
@@ -53,8 +54,9 @@ for the others.
    not calculated on this receipt path. Commands retain truthful eligibility
    checks: their receipt acknowledges durable input, not permission to run.
 2. Local selectors and ordinary commands take their control paths. Accepted
-   conversation input joins the owner's queue; text fragments are collected
-   through the configured quiet window. A batch created or extended by a poll
+   conversation input joins the owner's queue. Long pasted text that Telegram
+   Desktop split into parts is collected and reassembled as described in
+   "Split private messages" below. A batch created or extended by a poll
    receives that full window after deferred media, reply, command, and
    queued-notice work. The poll callback returns the durable cursor without
    awaiting that work or feedback HTTP. Local model/thinking selectors retain
@@ -275,6 +277,51 @@ audit evidence falls back to the established bounded tool name, never raw tool
 arguments. Persisted identifiers/types are checked against the versioned
 observability contract.
 
+## Split private messages
+
+Telegram Desktop cuts a message longer than 4,096 code points (8,192 with
+Premium) into several messages before sending. Its cut rule (`CutPart` and
+`Trim` in lib_ui `text_entity.cpp`) is deterministic, and
+`src/telegram-split.ts` ports it: only positions after half the limit are
+candidates; a blank line outranks a newline next to a quote or code block, which
+outranks a newline, then a space after `.?!`, after `,:;`, any space, a word
+separator, and finally a mid-word position; the highest rank wins and ties go to
+the latest position; whitespace is trimmed on both sides of the cut. A cut lands
+inside a formatted span only when that span covers the whole window, in which
+case the part is exactly the limit and Desktop drops that span's formatting.
+
+Admission (`TelegramOwnerBridge.addTextToBatch`) uses that rule:
+
+- A private text of at most 1,984 code points cannot be a non-final part (the
+  earliest cut is after code point 2,048; 64 code points absorb trimming). It
+  closes the batch it continues, or is queued at once as its own job.
+- A longer text opens a batch, or extends the open one, and waits for a
+  possible continuation.
+- A text continues the open batch only when its Telegram date is at most two
+  seconds after the previous part's and re-running the cut rule on
+  `previous + joiner + next` reproduces the previous part exactly for one of
+  `"\n\n"`, `"\n"`, `" "` or `""` at either limit. That joiner is recorded in
+  the batch text between the segment boundaries. When several joiners
+  reproduce the cut, the one with the lowest cut rank is chosen; at a quote or
+  code block edge a newline and a blank line can be indistinguishable. When
+  none reproduces, the open batch is sealed and the text is handled on its own.
+
+The model sees Telegram formatting as Markdown. Message entities (UTF-16
+offsets, which index JavaScript strings directly) are rendered as fenced code
+with its language, inline code, `>` quotes, bold, italic, strikethrough,
+underline, spoilers and links. A code block or quote cut in two is rendered as
+one block. The journal keeps the raw text, entities and joiners; rendering is
+derived from them (`ownerPromptText`, `batchPromptText`) by both dispatch and
+Markdown projection. Projection also accepts the raw text that earlier versions
+dispatched.
+
+What a cut loses cannot be recovered: extra whitespace removed at the cut and
+the formatting of a span Desktop hard-cut. A single long message with no line
+break after code point 2,048, followed within two seconds by another message,
+is indistinguishable from a split and is joined. Desktop's "Send as file"
+action sends a large paste as a document instead; the bridge does not accept
+text documents.
+
 ## Restrictions register
 
 Review this register in every PR against code, tests and dependencies. It records
@@ -286,8 +333,8 @@ is named. This is not an exhaustive inventory of every protocol/library bound.
 
 | Restriction | Why (what failure does it prevent) |
 | --- | --- |
-| Private text quiet window: default 4,000 ms, runtime configuration 100-5,000 ms (`inboundQuietWindowMs`); fixture bridge 0 disables batching. Location: core/runtime configuration and the admission/work-pump paths. A touched open batch gets the full window after deferred maintenance, including notices, with a pre-dispatch revision; unrelated polls do not move it. | The origin move prevents internal processing from consuming the four-second collection budget. Explicit approval: issue #13, 2026-11-10. That narrow approval does not establish approval of the older numeric configuration range. Polls remain sequential and dispatched history stays closed. Sean's 2026-11-16 feedback change separates their durable-admission return from deferred housekeeping, without changing the collection value. |
-| Private text fragments must also have exactly equal Telegram `message.date` values. Location: `src/core.ts:addTextToBatch`; fixed matcher. | Different whole-second timestamps immediately seal an open batch even inside the quiet window. This is a known cross-second paste limitation, not timestamp rewriting. The intended long-term rationale/approval for that restriction is not established; retaining the deadline improvement does not authorize a broader grouping rule. |
+| Private text split collection: a part of at most 1,984 code points is never collected. A longer part waits `clamp(1.5 x p95 of the last 50 observed inter-part arrival gaps, min(1,000 ms, cap), cap)`, the cap until any gap is observed; the cap is `inboundQuietWindowMs`, default 3,000 ms, runtime configuration 100-5,000 ms; fixture bridge 0 disables batching. The group runtime's quiet window uses the same setting. Location: `src/core.ts` (`adaptiveQuietWindowMs`, `addTextToBatch`), runtime configuration and the admission/work-pump paths. Approval: pending owner review of the split-message reassembly change. A touched open batch gets the full window after deferred maintenance, including notices, with a pre-dispatch revision; unrelated polls do not move it. | The origin move prevents internal processing from consuming the collection budget. Explicit approval: issue #13, 2026-11-10. That narrow approval does not establish approval of the older numeric configuration range. Polls remain sequential and dispatched history stays closed. Sean's 2026-11-16 feedback change separates their durable-admission return from deferred housekeeping, without changing the collection value. |
+| A private text joins the open batch only when its Telegram `message.date` is at most 2 seconds after the previous part's and Telegram Desktop's cut rule reproduces the previous part with one joiner. Location: `src/core.ts:addTextToBatch`, `src/telegram-split.ts:chooseSplitJoiner`. Approval: pending owner review of the split-message reassembly change. | Prevents unrelated messages from being merged while allowing a paste whose parts cross a second boundary. The cut rule is ported from Desktop and validated against that port, not against captured Desktop traffic. |
 | tests/core.test.ts quiet-timer fixture: 600,000 ms outer test timeout across its busy-expiry cases. Component test maintainers own this fixed value. Explicit owner approval: ten-minute test-only cap and expired-timer correction, recorded in the release review. | Bounds a stalled qualification run. Cancellation is checked at fixture boundaries and teardown shuts down the fake transport. The scenarios use a controlled clock and observable journal state, not elapsed-time performance assertions; production quiet-window values are unchanged. |
 
 ### Other effective bounds and policies

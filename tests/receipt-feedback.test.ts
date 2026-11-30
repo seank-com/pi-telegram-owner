@@ -3,10 +3,13 @@ import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { MemoryJournal, recover, TelegramOwnerBridge, type TelegramUpdate } from "../src/core.ts";
 import { createTelegramOwnerExtension, type PrototypeDependencies } from "../src/index.ts";
+import { longText, splitPaste } from "./split-fixture.ts";
 
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
 function gate() { let release!: () => void; const promise = new Promise<void>((resolve) => { release = resolve; }); return { promise, release }; }
-function input(id: number, text = "synthetic input", date = 123): TelegramUpdate {
+// A long part, so the bridge collects it while waiting for a possible continuation.
+const LONG_INPUT = longText("synthetic input");
+function input(id: number, text = LONG_INPUT, date = 123): TelegramUpdate {
 	return { update_id: id, message: { message_id: id * 10, date, text, chat: { id: 2, type: "private" }, from: { id: 1 } } };
 }
 function host(overrides: Partial<PrototypeDependencies> = {}) {
@@ -45,9 +48,10 @@ test("one early Collecting receipt and typing precede the quiet window and conte
 	assert.equal(receipt.type === "activity_started" && receipt.jobId, batch.type === "inbound_batch" && batch.batchId);
 });
 
-test("same-date fragments share their canonical batch receipt and duplicate or unauthorized updates add none", async (t) => {
+test("split parts share their canonical batch receipt and duplicate or unauthorized updates add none", async (t) => {
 	const h = host(); h.setIdle(false); t.after(() => h.emit("session_shutdown", { reason: "test" })); await h.start();
-	await h.batch([input(1, "part one"), input(2, "part two")]);
+	const paste = splitPaste("receipt");
+	await h.batch([input(1, paste.parts[0]), input(2, paste.parts[1])]);
 	await h.batch([input(1), { ...input(3), message: { ...input(3).message!, from: { id: 9 } } }]); await flush();
 	assert.equal(h.calls.filter((x) => x.startsWith("send:")).length, 1); assert.equal(h.calls.filter((x) => x === "typing").length, 2);
 	assert.equal(h.journal.records.filter((r) => r.type === "activity_started").length, 1);
@@ -58,7 +62,7 @@ test("an open busy batch does not falsely promise to start next ahead of an olde
 	const h = host(); h.setIdle(false); t.after(() => h.emit("session_shutdown", { reason: "test" })); await h.start();
 	await h.batch([input(1)]); await flush(); t.mock.timers.tick(4_000); await flush();
 	assert.equal(recover(h.journal.records).queued.length, 1);
-	await h.batch([input(2, "Synthetic later input", 124)]); await flush();
+	await h.batch([input(2, longText("Synthetic later input"), 124)]); await flush();
 	assert.deepEqual(h.calls.filter((call) => call.startsWith("send:20:")), ["send:20:Queued: The agent is busy."]);
 	assert.equal(recover(h.journal.records).queued.length, 1, "the new batch is still being collected, not positioned in the ready queue");
 });
@@ -150,7 +154,8 @@ test("a pending receipt send neither holds the cursor nor duplicates a fragment 
 	let release!: (id: string) => void; const pending = new Promise<string>((resolve) => { release = resolve; }); let sends = 0;
 	const h = host({ async sendActivity() { sends += 1; return pending; } });
 	t.after(async () => { release("42"); await h.emit("session_shutdown", { reason: "test" }); }); await h.start();
-	assert.equal(await h.batch([input(1)]), 1); assert.equal(await h.batch([input(2)]), 2);
+	const paste = splitPaste("pending receipt");
+	assert.equal(await h.batch([input(1, paste.parts[0])]), 1); assert.equal(await h.batch([input(2, paste.parts[1])]), 2);
 	assert.equal(sends, 1); assert.equal(h.journal.records.filter((r) => r.type === "activity_started").length, 0);
 	release("42"); await flush(); assert.equal(h.journal.records.filter((r) => r.type === "activity_started").length, 1);
 });

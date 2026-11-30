@@ -741,7 +741,7 @@ test("project configuration is absent without writes and validates the protected
 	assert.equal(loaded.config?.agentLabel, "Example Agent");
 	assert.equal(loaded.config?.formattedDelivery, true);
 	assert.deepEqual(loaded.config?.markdownProjection, { enabled: true, root, rootId: "pi-sessions" });
-	assert.equal(loaded.config?.inboundQuietWindowMs, 4_000);
+	assert.equal(loaded.config?.inboundQuietWindowMs, 3_000);
 	assert.equal(loaded.config?.journalPath, join(base, "state.jsonl"));
 	assert.equal(JSON.stringify(loaded).includes(secret), false);
 	assert.equal(Object.keys(loaded.config ?? {}).includes("token"), false);

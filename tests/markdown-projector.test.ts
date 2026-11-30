@@ -702,3 +702,19 @@ test("a reply that posted nothing is not archived", async (t) => {
 	];
 	expectProjection(await createProjector(archiveRoot, sessionRoot).reconcile(journal, session(sessionRoot, entries), async (record) => { journal.push(record); }), { projected: 1, unchanged: 0, deferred: 0 });
 });
+
+for (const dispatched of ["markdown", "legacy raw"] as const) test(`projector matches a formatted message dispatched as ${dispatched} text`, async (t) => {
+	const base = await mkdtemp(join(tmpdir(), "telegram-projector-entities-")); t.after(() => rm(base, { recursive: true, force: true }));
+	const archiveRoot = join(base, "archive"), sessionRoot = join(base, "sessions");
+	const body = dispatched === "markdown" ? "Run **this**:\n```sh\nnpm test\n```" : "Run this:\nnpm test";
+	const entries = [message("user0001", null, "user", `[telegram-job:job-1]\n${body}`, "2026-09-22T01:00:01.000Z")];
+	await persistSession(sessionRoot, entries);
+	const journal: JournalRecord[] = [
+		{ type: "update", schemaVersion: 2, updateId: 1, disposition: "accepted", timestamp: "2026-09-22T01:00:00.000Z", jobId: "job-1", messageId: 10, text: "Run this:\nnpm test", rawText: "Run this:\nnpm test", entities: [{ type: "bold", offset: 4, length: 4 }, { type: "pre", offset: 10, length: 8, language: "sh" }], chatId: 70, userId: 7 },
+		{ type: "dispatched", jobId: "job-1", sessionId: "session-1" },
+	];
+	const projector = createProjector(archiveRoot, sessionRoot);
+	expectProjection(await projector.reconcile(journal, session(sessionRoot, entries), async (record) => { journal.push(record); }), { projected: 1, unchanged: 0, deferred: 0 });
+	const directory = join(archiveRoot, "messages", "2026", "09");
+	assert.equal(noteBody(await readFile(join(directory, (await readdir(directory))[0]!), "utf8")), body);
+});

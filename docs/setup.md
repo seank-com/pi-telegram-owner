@@ -13,7 +13,7 @@ Create a protected project configuration directory (0700) and config.json (0600)
   "tokenEnv": "TELEGRAM_BOT_TOKEN",
   "agentLabel": "Example agent",
   "formattedDelivery": true,
-  "inboundQuietWindowMs": 4000,
+  "inboundQuietWindowMs": 3000,
   "datastore": { "mode": "auto", "store": "telegram" },
   "markdownProjection": { "enabled": true, "rootId": "pi-sessions" }
 }
