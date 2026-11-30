@@ -277,6 +277,7 @@ test("a request with telegram_group_send wakes the mentioned peer, whose answer 
 	const { agents, shared } = await twoAgents(t);
 	await waitFor(() => agents.a.status().includes("group=verified") && agents.b.status().includes("group=verified"));
 	const send = agents.a.tools.get("telegram_group_send");
+	assert.match(send.description, /Agent B \(@example_agent_b_bot\)/);
 	const result = await send.execute("call-1", { kind: "request", recipients: ["@example_agent_b_bot"], text: "@example_agent_b_bot what is the deploy status?" });
 	const requestId = result.details.messageId as number;
 	await waitFor(() => agents.b.prompts.length === 1);
