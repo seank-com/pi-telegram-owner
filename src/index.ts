@@ -178,7 +178,6 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		let markdownWorker: Promise<void> | undefined;
 		let workPending = false;
 		let workScheduled = false;
-		const touchedFeedbackBatches = new Set<string>();
 		let quietTimer: ReturnType<typeof setTimeout> | undefined;
 		let projectionRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 		let projectionRefreshPending = false;
@@ -441,12 +440,7 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 			await syncMediaEvents();
 		};
 
-		const rearmPendingBatches = async (): Promise<void> => {
-			if (touchedFeedbackBatches.size) await bridge?.rearmQuietDeadline([...touchedFeedbackBatches]);
-		};
-
 		const dispatchIfIdle = async (ctx: ExtensionContext): Promise<void> => {
-			await rearmPendingBatches();
 			if (!bridge || bridge.pendingReplyCount > 0 || compacting || switching || !ctx.isIdle()) return;
 			await bridge.dispatchNext(
 				ctx.sessionManager.getSessionId(),
@@ -480,7 +474,7 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 			quietTimer = undefined;
 			const delay = bridge?.nextBatchReadyDelayMs;
 			if (delay === undefined) return;
-			quietTimer = setTimeout(() => { quietTimer = undefined; void serialized(async () => { await rearmPendingBatches(); await bridge?.sealReadyBatches(); await dispatchIfIdle(ctx); await postQueuedNotices(); scheduleQuietDispatch(ctx); }); }, delay);
+			quietTimer = setTimeout(() => { quietTimer = undefined; void serialized(async () => { await bridge?.sealReadyBatches(); await dispatchIfIdle(ctx); await postQueuedNotices(); scheduleQuietDispatch(ctx); }); }, delay);
 			quietTimer.unref?.();
 		};
 
@@ -567,18 +561,14 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 				while (workPending && generation === ownGeneration && connection.phase !== "stopping") {
 					const owner = bridge;
 					workPending = false;
-					const touched = [...touchedFeedbackBatches];
-					touchedFeedbackBatches.clear();
 					await processPendingCommands(ctx);
 					if (generation !== ownGeneration || bridge !== owner) break;
 					await capturePendingInboundMedia();
 					if (generation !== ownGeneration || bridge !== owner) break;
 					await retryPendingReplies();
 					if (generation !== ownGeneration || bridge !== owner) break;
-					await bridge?.rearmQuietDeadline(touched);
 					await dispatchIfIdle(ctx);
 					await postQueuedNotices();
-					await bridge?.rearmQuietDeadline(touched);
 					scheduleQuietDispatch(ctx);
 				}
 			}).catch((error) => { if (generation === ownGeneration && connection.phase !== "stopping") noteError(error); }).finally(() => {
@@ -1165,7 +1155,6 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 			updateRecall();
 			generation += 1;
 			workPending = false;
-			touchedFeedbackBatches.clear();
 			phaseNotice?.clock.stop();
 			phaseController.abort(new Error("Telegram owner session replaced"));
 			phaseController = new AbortController();
@@ -1269,16 +1258,13 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 					const owner = bridge;
 					const state = await owner.ingestBatch(updates, (update) => localSelectors.handle(update, true), (job) => {
 						if (generation === ownGeneration && bridge === owner) {
-							if (job.batchId) touchedFeedbackBatches.add(job.batchId);
 							startReceiptFeedback(job, ctx);
 						}
 					});
 					if (generation !== ownGeneration || bridge !== owner) return state.cursor;
 					groupRuntime?.notifyUpdates();
 					groupRuntime?.notifyIdle();
-					await owner.rearmQuietDeadline(state.touchedBatchIds);
 					if (generation !== ownGeneration || bridge !== owner) return state.cursor;
-					for (const id of state.touchedBatchIds) touchedFeedbackBatches.add(id);
 					if (state.acceptedModelInput || state.pendingCommands.length || state.repliesToRetry.length || state.queued.length) scheduleWork(ctx);
 					else if (updates.length === 0) queueMarkdown(ctx);
 					return state.cursor;
@@ -1417,7 +1403,6 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 			pi.setActiveTools?.((pi.getActiveTools?.() ?? []).filter(name => name !== "telegram_recall"));
 			generation += 1;
 			workPending = false;
-			touchedFeedbackBatches.clear();
 			selectors?.invalidate();
 			cancelSelectorAnswers();
 			if (quietTimer) clearTimeout(quietTimer);

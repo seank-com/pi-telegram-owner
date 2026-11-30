@@ -38,7 +38,7 @@ test("one early Collecting receipt and typing precede the quiet window and conte
 	await h.batch([input(1)]); await flush();
 	assert.equal(h.contextReads, 0); assert.deepEqual(h.calls.filter((x) => x.startsWith("send:")), ["send:10:Collecting..."]);
 	assert.equal(h.calls.filter((x) => x === "typing").length, 1); assert.equal(h.prompts.length, 0);
-	t.mock.timers.tick(3_999); await flush(); assert.equal(h.prompts.length, 0);
+	t.mock.timers.tick(2_999); await flush(); assert.equal(h.prompts.length, 0);
 	t.mock.timers.tick(1); await h.dispatched;
 	await h.emit("input", { source: "extension", text: h.prompts[0] }); await h.emit("before_agent_start", { prompt: h.prompts[0] });
 	t.mock.timers.tick(1_000); await flush();
@@ -98,7 +98,7 @@ test("a held previous reply cannot hold the next durable receipt", async (t) => 
 	held.release(); await admission; await settlement;
 });
 
-test("settling a held previous reply cannot consume the next input's full collection window", async (t) => {
+test("settling a held reply does not restart an expired collection window", async (t) => {
 	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_800_000_000_000 });
 	const entered = gate(), held = gate();
 	const h = host({ async sendReply() { entered.release(); await held.promise; return "reply"; } });
@@ -109,9 +109,7 @@ test("settling a held previous reply cannot consume the next input's full collec
 	const settlement = h.emit("agent_settled"); await entered.promise;
 	await h.batch([input(2)]); t.mock.timers.tick(60_000); await flush();
 	assert.equal(h.prompts.length, 1);
-	held.release(); await settlement; await flush(); assert.equal(h.prompts.length, 1);
-	t.mock.timers.tick(3_999); await flush(); assert.equal(h.prompts.length, 1);
-	t.mock.timers.tick(1); await flush(); assert.equal(h.prompts.length, 2);
+	held.release(); await settlement; await flush(); assert.equal(h.prompts.length, 2);
 });
 
 for (const command of ["/new", "/compact"]) test(`${command} receives feedback behind a held reply and reuses it for the host phase`, async (t) => {
@@ -171,15 +169,15 @@ test("image receipt precedes slow capture while dispatch still requires durable 
 	held.release(); await h.dispatched; assert.equal(h.journal.records.some((r) => r.type === "media_captured"), true);
 });
 
-test("concurrent sealing cannot consume the window while a durable batch append is held", async (t) => {
+test("concurrent sealing respects the original deadline after a held durable append", async (t) => {
 	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_800_000_000_000 });
 	const journal = new MemoryJournal(), entered = gate(), held = gate(), append = journal.append.bind(journal);
 	let first = true; journal.append = async (record) => { if (first && record.type === "inbound_batch") { first = false; entered.release(); await held.promise; } await append(record); };
 	const bridge = new TelegramOwnerBridge(journal, 1, 2); await bridge.initialize(); t.after(() => held.release());
 	const admission = bridge.ingestBatch([input(1)]); await entered.promise;
 	const seal = bridge.sealReadyBatches(); t.mock.timers.tick(5_000); held.release(); await admission;
-	assert.equal(await seal, 0); assert.equal(recover(journal.records).queued.length, 0);
-	t.mock.timers.tick(4_000); assert.equal(await bridge.sealReadyBatches(), 1); assert.equal(recover(journal.records).queued.length, 1);
+	assert.equal(await seal, 1); assert.equal(recover(journal.records).queued.length, 1);
+	assert.equal(await bridge.sealReadyBatches(), 0);
 });
 
 test("failed queued feedback is not retried by housekeeping, but a new phase may attempt its current text", async (t) => {

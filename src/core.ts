@@ -360,7 +360,7 @@ export function privateOwnerActivity(records: readonly JournalRecord[], privateC
 export interface TelegramBridgeOptions {
 	/** Runtime-selected; false retains exact plain-v1 delivery. */
 	formattedDelivery?: boolean;
-	/** Longest wait for the next part of a long private text that Telegram Desktop may have split. Default 3000ms; 0 disables collection. */
+	/** Group quiet window; zero in bridge fixtures disables private collection. */
 	inboundQuietWindowMs?: number;
 	/** The configured group chat, whose updates are kept for the group runtime. */
 	groupChatId?: number;
@@ -407,15 +407,10 @@ function validateWorkItem(record: Extract<JournalRecord, { type: "work_item" }>)
 
 export class StateCorruptionError extends Error {}
 
-export const DEFAULT_INBOUND_QUIET_WINDOW_MS = 3_000;
+export const DEFAULT_INBOUND_QUIET_WINDOW_MS = 4_000;
+const PRIVATE_COLLECTION_MS = 3_000;
 export const MIN_INBOUND_QUIET_WINDOW_MS = 100;
 export const MAX_INBOUND_QUIET_WINDOW_MS = 5_000;
-/** Shortest adaptive wait for a further split part (capped by the configured window). */
-export const MIN_ADAPTIVE_QUIET_WINDOW_MS = 1_000;
-/** Consecutive parts of one split message carry Telegram dates at most this many seconds apart. */
-export const MAX_SPLIT_PART_DATE_GAP_SECONDS = 2;
-/** Recent observed inter-part gaps used for the adaptive wait. */
-const ADAPTIVE_GAP_SAMPLE = 50;
 
 type UpdateRecord = Extract<JournalRecord, { type: "update" }>;
 type BatchRecord = Extract<JournalRecord, { type: "inbound_batch" }>;
@@ -443,34 +438,6 @@ export function batchPromptText(batch: BatchRecord, members: ReadonlyArray<Updat
 	if (parts.every((part) => !part.entities.length)) return batch.text;
 	const joiners = batch.boundaries.slice(1).map((boundary, index) => batch.text.slice(batch.boundaries[index]!.end, boundary.start));
 	return telegramEntitiesToMarkdown(joinSplitParts(parts, joiners));
-}
-
-/** Arrival gaps between consecutive parts of collected batches, oldest first. */
-export function observedSplitGapsMs(records: readonly JournalRecord[]): number[] {
-	const arrivals = new Map<string, number>();
-	const latest = new Map<string, BatchRecord>();
-	for (const record of records) {
-		if (record.type === "update" && record.jobId) arrivals.set(record.jobId, Date.parse(record.timestamp));
-		else if (record.type === "inbound_batch") latest.set(record.batchId, record);
-	}
-	const gaps: number[] = [];
-	for (const batch of latest.values()) {
-		for (let index = 1; index < batch.memberJobIds.length; index++) {
-			const gap = arrivals.get(batch.memberJobIds[index]!)! - arrivals.get(batch.memberJobIds[index - 1]!)!;
-			if (Number.isFinite(gap) && gap >= 0) gaps.push(gap);
-		}
-	}
-	return gaps;
-}
-
-/** clamp(1.5 x p95 of recent inter-part gaps, min(1000, cap), cap); the cap until any gap is observed. */
-export function adaptiveQuietWindowMs(gaps: readonly number[], capMs: number): number {
-	if (capMs <= 0) return 0;
-	const recent = gaps.slice(-ADAPTIVE_GAP_SAMPLE);
-	if (!recent.length) return capMs;
-	const sorted = [...recent].sort((a, b) => a - b);
-	const p95 = sorted[Math.max(0, Math.ceil(sorted.length * 0.95) - 1)]!;
-	return Math.round(Math.min(capMs, Math.max(Math.min(MIN_ADAPTIVE_QUIET_WINDOW_MS, capMs), p95 * 1.5)));
 }
 
 function sha256(value: string): string {
@@ -1036,16 +1003,11 @@ export class TelegramOwnerBridge {
 		return [...this.records].reverse().find((record): record is Extract<JournalRecord, { type: "update" }> => record.type === "update" && record.jobId === jobId);
 	}
 
-	/** The current wait for a further part: adaptive to observed inter-part gaps, capped by the configured window. */
-	get quietWindowMs(): number {
-		return adaptiveQuietWindowMs(observedSplitGapsMs(this.records), this.inboundQuietWindowMs);
-	}
-
 	/**
 	 * Admits a private text part. A part Desktop could not have cut further (at most 1984 code points) is final:
 	 * it closes the open batch it continues, or stays a standalone job. A longer part opens or extends a batch that
-	 * waits briefly for a continuation. A part joins the open batch only when its Telegram date is at most two
-	 * seconds after the previous part's and Desktop's cut rule reproduces the previous part with some joiner.
+	 * waits three seconds from admission for a continuation. A part joins only before that deadline
+	 * and only when Desktop's cut rule reproduces the previous part with some joiner.
 	 * Returns the batch the part joined, or undefined for a standalone job.
 	 */
 	private async addTextToBatch(job: Job, part: TelegramText): Promise<string | undefined> {
@@ -1056,14 +1018,13 @@ export class TelegramOwnerBridge {
 		if (open) {
 			const previousJobId = open.memberJobIds.at(-1);
 			const previous = previousJobId ? this.updateForJob(previousJobId) : undefined;
-			const dateGap = previous?.telegramDate !== undefined && job.telegramDate !== undefined ? job.telegramDate - previous.telegramDate : undefined;
-			if (previous && dateGap !== undefined && dateGap >= 0 && dateGap <= MAX_SPLIT_PART_DATE_GAP_SECONDS && now < new Date(open.readyAt).valueOf()) joiner = chooseSplitJoiner(telegramTextOf(previous), part)?.joiner;
+			if (previous && now < new Date(open.readyAt).valueOf()) joiner = chooseSplitJoiner(telegramTextOf(previous), part)?.joiner;
 			if (joiner === undefined) {
 				await this.sealOpenBatch();
 				open = undefined;
 			}
 		}
-		const readyAt = new Date(now + this.quietWindowMs).toISOString();
+		const readyAt = final ? open?.readyAt ?? new Date(now).toISOString() : new Date(now + PRIVATE_COLLECTION_MS).toISOString();
 		if (!open) {
 			if (final) return undefined;
 			const batchId = randomUUID();
@@ -1077,31 +1038,12 @@ export class TelegramOwnerBridge {
 		return open.batchId;
 	}
 
-	/** Moves the full quiet-window origin to now for batches this poll created or extended. Sealed history is left closed. */
-	rearmQuietDeadline(batchIds: readonly string[]): Promise<void> {
-		return this.batchWork(() => this.rearmQuietDeadlineNow(batchIds));
-	}
-
-	private async rearmQuietDeadlineNow(batchIds: readonly string[]): Promise<void> {
-		if (this.inboundQuietWindowMs <= 0 || batchIds.length === 0) return;
-		const readyAt = new Date(this.now() + this.quietWindowMs).toISOString();
-		const seen = new Set<string>();
-		for (const batchId of batchIds) {
-			if (seen.has(batchId)) continue;
-			seen.add(batchId);
-			const latest = this.latestBatch(batchId);
-			if (!latest || latest.state !== "open" || latest.readyAt === readyAt) continue;
-			await this.append({ ...latest, revision: latest.revision + 1, readyAt });
-		}
-	}
-
-	ingestBatch(updates: TelegramUpdate[], local?: (update: TelegramUpdate) => Promise<boolean>, onAccepted?: (job: Job) => void): Promise<Recovery & { acceptedModelInput: boolean; acceptedModelInputCount: number; touchedBatchIds: string[] }> {
+	ingestBatch(updates: TelegramUpdate[], local?: (update: TelegramUpdate) => Promise<boolean>, onAccepted?: (job: Job) => void): Promise<Recovery & { acceptedModelInput: boolean; acceptedModelInputCount: number }> {
 		return this.batchWork(() => this.ingestBatchNow(updates, local, onAccepted));
 	}
 
-	private async ingestBatchNow(updates: TelegramUpdate[], local?: (update: TelegramUpdate) => Promise<boolean>, onAccepted?: (job: Job) => void): Promise<Recovery & { acceptedModelInput: boolean; acceptedModelInputCount: number; touchedBatchIds: string[] }> {
+	private async ingestBatchNow(updates: TelegramUpdate[], local?: (update: TelegramUpdate) => Promise<boolean>, onAccepted?: (job: Job) => void): Promise<Recovery & { acceptedModelInput: boolean; acceptedModelInputCount: number }> {
 		const seen = new Set(this.records.filter((r) => r.type === "update").map((r) => r.updateId));
-		const touchedBatchIds: string[] = [];
 		let acceptedModelInputCount = 0;
 		for (const update of updates) {
 			if (seen.has(update.update_id)) {
@@ -1148,15 +1090,12 @@ export class TelegramOwnerBridge {
 				let batchId: string | undefined;
 				if (!command && !image && Boolean(message?.text?.trim()) && this.inboundQuietWindowMs > 0) {
 					batchId = await this.addTextToBatch(job, { text, entities: entitiesForText(message!.text!, text, message!.entities) });
-					if (batchId) touchedBatchIds.push(batchId);
 				} else await this.sealOpenBatch();
 				onAccepted?.(batchId ? { ...job, jobId: batchId, batchId } : job);
 			}
 			seen.add(update.update_id);
 		}
-		// Publish the post-admission deadline before another batch operation can seal.
-		await this.rearmQuietDeadlineNow(touchedBatchIds);
-		return { ...recover(this.records, this.now()), acceptedModelInput: acceptedModelInputCount > 0, acceptedModelInputCount, touchedBatchIds };
+		return { ...recover(this.records, this.now()), acceptedModelInput: acceptedModelInputCount > 0, acceptedModelInputCount };
 	}
 
 	private classifyGroup(update: TelegramUpdate): GroupUpdatePayload | undefined {

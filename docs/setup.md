@@ -13,7 +13,7 @@ Create a protected project configuration directory (0700) and config.json (0600)
   "tokenEnv": "TELEGRAM_BOT_TOKEN",
   "agentLabel": "Example agent",
   "formattedDelivery": true,
-  "inboundQuietWindowMs": 3000,
+  "inboundQuietWindowMs": 4000,
   "datastore": { "mode": "auto", "store": "telegram" },
   "markdownProjection": { "enabled": true, "rootId": "pi-sessions" }
 }
@@ -462,3 +462,5 @@ check exercises installed native helpers, both CLIs and real Pi loading in
 disposable homes/profiles. Separate composition uses explicit DATASTORE_TARBALL
 and OBSERVABILITY_TARBALL with npm run test:integration. Select the existing patched
 host with PI_CODING_AGENT_PACKAGE; no live host installation is changed.
+
+`inboundQuietWindowMs` configures the group quiet window (default 4,000 ms). Private text collection is fixed: a part over 1,984 code points waits 3,000 ms from admission; a shorter or equal part dispatches immediately or seals a matching Desktop split.

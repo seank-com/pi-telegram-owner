@@ -62,15 +62,11 @@ for the others.
    awaiting that work or feedback HTTP. Local model/thinking selectors retain
    their separate durable control path and picker feedback. A coalesced serial
    work pump owns ordinary command and conversation work;
-   pending touched batches are rearmed before seal/dispatch and after the pump's
-   notices, so housekeeping cannot consume the collection budget. Admission's
-   initial deadline and rearm are one batch operation, preventing another lane
-   from sealing an intermediate revision.
-   Empty polls and polls that do not create or extend the batch do not move an
-   existing deadline. Once that deadline has passed, the batch is durably sealed
-   even while Pi is busy; dispatch still waits for idle. Restart uses the latest
-   durable deadline. A crash before the post-maintenance revision leaves the
-   admission-time deadline. Photos are captured before dispatch.
+   housekeeping does not rearm private collection. Each admitted long part
+   records its deadline durably; empty and unrelated polls leave it unchanged.
+   Once the deadline passes, the batch is durably sealed even while Pi is busy;
+   dispatch still waits for idle. Restart uses the latest durable deadline.
+   Photos are captured before dispatch.
 3. When Pi and delivery state permit, `dispatchNext()` records the work and sends
    its envelope/input to the existing Pi session. Lifecycle hooks start private
    activity, promote the existing receipt to `Thinking (NN%)`, update it from
@@ -295,10 +291,10 @@ Admission (`TelegramOwnerBridge.addTextToBatch`) uses that rule:
 - A private text of at most 1,984 code points cannot be a non-final part (the
   earliest cut is after code point 2,048; 64 code points absorb trimming). It
   closes the batch it continues, or is queued at once as its own job.
-- A longer text opens a batch, or extends the open one, and waits for a
+- A longer text opens a batch, or extends the open one, and waits 3,000 ms from admission for a
   possible continuation.
-- A text continues the open batch only when its Telegram date is at most two
-  seconds after the previous part's and re-running the cut rule on
+- A text continues the open batch only when admitted strictly before the current
+  3,000 ms deadline and re-running the cut rule on
   `previous + joiner + next` reproduces the previous part exactly for one of
   `"\n\n"`, `"\n"`, `" "` or `""` at either limit. That joiner is recorded in
   the batch text between the segment boundaries. When several joiners
@@ -317,7 +313,7 @@ dispatched.
 
 What a cut loses cannot be recovered: extra whitespace removed at the cut and
 the formatting of a span Desktop hard-cut. A single long message with no line
-break after code point 2,048, followed within two seconds by another message,
+break after code point 2,048, followed inside the collection window by another message,
 is indistinguishable from a split and is joined. Desktop's "Send as file"
 action sends a large paste as a document instead; the bridge does not accept
 text documents.
@@ -333,8 +329,8 @@ is named. This is not an exhaustive inventory of every protocol/library bound.
 
 | Restriction | Why (what failure does it prevent) |
 | --- | --- |
-| Private text split collection: a part of at most 1,984 code points is never collected. A longer part waits `clamp(1.5 x p95 of the last 50 observed inter-part arrival gaps, min(1,000 ms, cap), cap)`, the cap until any gap is observed; the cap is `inboundQuietWindowMs`, default 3,000 ms, runtime configuration 100-5,000 ms; fixture bridge 0 disables batching. The group runtime's quiet window uses the same setting. Location: `src/core.ts` (`adaptiveQuietWindowMs`, `addTextToBatch`), runtime configuration and the admission/work-pump paths. Approval: pending owner review of the split-message reassembly change. A touched open batch gets the full window after deferred maintenance, including notices, with a pre-dispatch revision; unrelated polls do not move it. | The origin move prevents internal processing from consuming the collection budget. Explicit approval: issue #13, 2026-11-10. That narrow approval does not establish approval of the older numeric configuration range. Polls remain sequential and dispatched history stays closed. Sean's 2026-11-16 feedback change separates their durable-admission return from deferred housekeeping, without changing the collection value. |
-| A private text joins the open batch only when its Telegram `message.date` is at most 2 seconds after the previous part's and Telegram Desktop's cut rule reproduces the previous part with one joiner. Location: `src/core.ts:addTextToBatch`, `src/telegram-split.ts:chooseSplitJoiner`. Approval: pending owner review of the split-message reassembly change. | Prevents unrelated messages from being merged while allowing a paste whose parts cross a second boundary. The cut rule is ported from Desktop and validated against that port, not against captured Desktop traffic. |
+| Private text split collection: over 1,984 code points opens or extends a fixed 3,000 ms admission window; at most 1,984 dispatches immediately or seals a matching batch. Maintenance does not move the deadline. Fixture bridge 0 disables collection. Group timing remains separately configured by `inboundQuietWindowMs` (default 4,000 ms; runtime range 100–5,000 ms). Location: `src/core.ts:addTextToBatch`, `src/group-runtime.ts`. Approval: owner feedback on PR #19 for the fixed private rule. | Prevents partial paste dispatch while keeping short texts immediate. |
+| A private text joins the open batch only when admission is strictly before the private deadline and Telegram Desktop's cut rule reproduces the previous part with one joiner. Location: `src/core.ts:addTextToBatch`, `src/telegram-split.ts:chooseSplitJoiner`. Approval: pending owner review of the split-message reassembly change. | Prevents unrelated messages from being merged while allowing a paste whose parts cross a second boundary. The cut rule is ported from Desktop and validated against that port, not against captured Desktop traffic. |
 | tests/core.test.ts quiet-timer fixture: 600,000 ms outer test timeout across its busy-expiry cases. Component test maintainers own this fixed value. Explicit owner approval: ten-minute test-only cap and expired-timer correction, recorded in the release review. | Bounds a stalled qualification run. Cancellation is checked at fixture boundaries and teardown shuts down the fake transport. The scenarios use a controlled clock and observable journal state, not elapsed-time performance assertions; production quiet-window values are unchanged. |
 
 ### Other effective bounds and policies
