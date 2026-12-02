@@ -98,6 +98,7 @@ export default function(pi) {
 			clearScreen() {},
 			setTitle() {},
 			setProgress() {},
+			setProgramStatus() {},
 		},
 		verbose: false,
 	});
