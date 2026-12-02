@@ -688,8 +688,7 @@ sending; unknown recipients and attempts to answer another agent's obligation
 fail before publication. New Request bodies prepend any missing recipient
 @mentions, preserving existing case-insensitive mentions and the supplied text.
 Both the send plan and published group text include those mentions. Routing
-still uses the explicit recipient metadata: additional names mentioned in prose
-are not recipients. Replies and notifications do not gain automatic mentions.
+uses explicit recipient metadata. Before publication, the group send tool rejects a configured sister's @mention unless the message is a Request and lists her as a recipient. It does not convert Replies or Notifies into Requests. Untagged Replies and Notifies and owner chat are unchanged. Approved by Sean as conveyed in group message 2026; the group chat fixtures verify rejection without publication and valid Request routing.
 Recovery of an already accepted historical send never republishes it just to
 add a mention.
 
