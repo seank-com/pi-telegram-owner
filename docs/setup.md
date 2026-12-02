@@ -123,7 +123,8 @@ curl -s -X POST http://127.0.0.1:7351/queue -H 'Content-Type: application/json' 
 logical request so retries do not queue duplicates. `GET /status` returns
 `state` (`idle` or `busy`), `queue` (`owner` and `peer` counts) and `group`
 (`unconfigured`, `verifying`, `verified` or `unverified`). It also includes
-`ownerActivity.lastOwnerMessageAt` and `ownerActivity.lastAgentMessageAt`.
+`ownerActivity.lastOwnerMessageAt` and `ownerActivity.lastAgentMessageAt`, plus
+`model` (the live `provider/model` string, or `null` when unavailable or during a session transition).
 Which messages those fields count, what null means, and the absence of an
 active flag or recency window are defined under [Queue endpoint](design.md#queue-endpoint).
 The endpoint never listens on other interfaces. A

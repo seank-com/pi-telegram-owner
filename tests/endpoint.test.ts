@@ -90,6 +90,7 @@ function extensionHarness() {
 	const prompts: string[] = [];
 	let status = "";
 	let idle = true;
+	let model: { provider: string; id: string } | undefined;
 	let onBatch: ((updates: TelegramUpdate[]) => Promise<number | undefined>) | undefined;
 	type Handler = (event: any, ctx: ExtensionContext) => unknown;
 	const handlers = new Map<string, Handler[]>();
@@ -107,6 +108,7 @@ function extensionHarness() {
 	} })(pi);
 	const ctx = {
 		cwd: PROJECT_ROOT, isIdle: () => idle,
+		get model() { return model; },
 		sessionManager: { getSessionId: () => "endpoint", getBranch: () => [] },
 		ui: { setStatus: (_key: string, value?: string) => { status = value ?? ""; }, notify() {} },
 	} as unknown as ExtensionContext;
@@ -118,9 +120,26 @@ function extensionHarness() {
 		port: () => Number(/endpoint=127\.0\.0\.1:(\d+)/.exec(status)?.[1]),
 		status: () => status,
 		setIdle(value: boolean) { idle = value; },
+		setModel(value: typeof model) { model = value; },
 		batch: (updates: TelegramUpdate[]) => onBatch!(updates),
 	};
 }
+
+test("status reads the live model and hides it during host transitions", async t => {
+	const host = extensionHarness();
+	t.after(() => host.emit('session_shutdown', { reason: 'exit' }));
+	await host.emit('session_start', { reason: 'startup' });
+	const model = async () => (await (await fetch(`http://127.0.0.1:${host.port()}/status`)).json()).model;
+	assert.equal(await model(), null);
+	host.setModel({ provider: 'ollama', id: 'local' });
+	assert.equal(await model(), 'ollama/local');
+	host.setModel({ provider: 'openai-codex', id: 'sol' });
+	assert.equal(await model(), 'openai-codex/sol');
+	await host.emit('session_before_tree', {});
+	assert.equal(await model(), null);
+	await host.emit('session_tree', {});
+	assert.equal(await model(), 'openai-codex/sol');
+});
 
 test("an instruction is durably queued, runs as an owner-authority turn and replies privately without an anchor", async (t) => {
 	const host = extensionHarness();
@@ -153,7 +172,7 @@ test("an instruction is durably queued, runs as an owner-authority turn and repl
 	assert.equal(idleStatus.ownerActivity.lastOwnerMessageAt, null);
 	assert.equal(typeof idleStatus.ownerActivity.lastAgentMessageAt, "string");
 	const { ownerActivity: _sentActivity, ...idleRest } = idleStatus;
-	assert.deepEqual(idleRest, { state: "idle", queue: { owner: 0, peer: 0 }, group: "unconfigured", tasks:[{taskId:accepted.body.itemId,state:'completed',disposition:'completed',pending:[]}] });
+	assert.deepEqual(idleRest, { model: null, state: "idle", queue: { owner: 0, peer: 0 }, group: "unconfigured", tasks:[{taskId:accepted.body.itemId,state:'completed',disposition:'completed',pending:[]}] });
 	await host.emit("session_shutdown", { type: "session_shutdown", reason: "exit" });
 	await assert.rejects(fetch(`http://127.0.0.1:${port}/status`), "the endpoint stops on shutdown");
 });
@@ -166,7 +185,7 @@ test("an instruction for nobody runs silently, and group requests are refused wi
 	const quiet = await post(port, "/queue", { kind: "instruction", reply: "none", text: "Refresh your notes." });
 	assert.equal(quiet.status, 202);
 	assert.equal(host.calls.length, 0, "an item with no reply destination gets no queued notice");
-	assert.deepEqual(await (await fetch(`http://127.0.0.1:${port}/status`)).json(), { state: "busy", queue: { owner: 1, peer: 0 }, group: "unconfigured", tasks: [], ownerActivity: { lastOwnerMessageAt: null, lastAgentMessageAt: null } });
+	assert.deepEqual(await (await fetch(`http://127.0.0.1:${port}/status`)).json(), { model: null, state: "busy", queue: { owner: 1, peer: 0 }, group: "unconfigured", tasks: [], ownerActivity: { lastOwnerMessageAt: null, lastAgentMessageAt: null } });
 	assert.equal((await post(port, "/queue", { kind: "instruction", reply: "group", text: "x" })).status, 409);
 	assert.equal((await post(port, "/queue", { kind: "group-message", messageId: 4 })).status, 409);
 	assert.equal((await post(port, "/queue", { kind: "instruction", reply: "private" })).status, 400);

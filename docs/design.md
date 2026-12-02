@@ -969,7 +969,11 @@ the private chat while delivery keeps retrying.
   group is verified. It also reports local task identities, execution/waiting
   state, pending request/recipient identities and terminal dispositions without
   including task text or private destination details. `idle` describes the
-  execution queue, not the absence of waiting obligations. `ownerActivity` is
+  execution queue, not the absence of waiting obligations. `model` reports the
+  current session's live `provider/model` string, not a saved default. It is
+  `null` when there is no current model, the endpoint's session generation no
+  longer matches, a session switch is in progress, or a host transition is open.
+  `ownerActivity` is
   a separate facts-only object. A successful response includes it:
 
   ```json
