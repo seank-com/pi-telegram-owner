@@ -4,6 +4,7 @@ export const TELEGRAM_OWNER_COMMANDS = [
 	{ name: "stop", description: "Stop the current run." },
 	{ name: "compact", description: "Compact the current session context." },
 	{ name: "new", description: "Start a fresh session." },
+	{ name: "reload", description: "Reload extensions, skills, prompts, themes, and context files." },
 	{ name: "save", description: "Save this project's model and thinking defaults." },
 ] as const;
 

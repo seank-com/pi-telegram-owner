@@ -179,6 +179,10 @@ A cancelled external switch/fork/tree transition has no public cancellation
 notification and can leave selector admission blocked until `session_start` or
 a completed tree navigation. See [operator guidance](setup.md#local-model-and-thinking-selectors).
 
+## Owner reload
+
+`/reload` is an authenticated, argument-free private owner command. It is idle-only. The extension starts the durable command, then dispatches the internal `telegram-reload` command. That handler calls `ExtensionCommandContext.reload()` and returns. It does not use the old extension context after reload. The replacement runtime completes the command on `session_start` with reason `reload`, using that runtime's session and context. Queued journal work is not interrupted by the reload shutdown and is dispatched by the new runtime. A busy session refuses the command. A reload that never reaches the new runtime stays an uncertain command and is reported as interrupted on a later start, not as success.
+
 ## Project preference save
 
 `/save` is an authenticated, argument-free private owner command in the ordinary

@@ -311,7 +311,7 @@ so the hook cannot prevent that earlier abort. Avoid manual Pi compaction while
 accepted Telegram work is active; this remains a host limitation.
 
 The private-chat command menu and `/help` advertise `/model` and `/thinking`
-alongside `/help`, `/status`, `/stop`, `/compact`, `/new` and `/save`. They can also be typed
+alongside `/help`, `/status`, `/stop`, `/compact`, `/new`, `/reload` and `/save`. They can also be typed
 directly. Startup reconciliation and the menu CLI publish the same command list;
 menu visibility does not change selector ownership or idle-admission checks.
 

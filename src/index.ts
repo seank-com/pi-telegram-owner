@@ -203,6 +203,7 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		const commandReceipt = {
 			compact: "Compaction requested...",
 			new: "Starting new session...",
+			reload: "Reloading...",
 		} as const;
 		let phaseController = new AbortController();
 		type PhaseNotice = { id: string; jobId: string; commandOwned: boolean; text: string; requestedText: string; suffix?: string; clock: TelegramStepClock; controller: AbortController };
@@ -768,6 +769,30 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 					}
 					return "continue";
 				}
+				case "reload": {
+					if (!ctx.isIdle() || compacting || switching) {
+						await completeCommand(job, `${agentLabel} is busy; /reload was not started.`);
+						return "continue";
+					}
+					switching = true;
+					updateStatus();
+					const reloadOwned = generation;
+					await showPhase(job.jobId, commandReceipt.reload, true);
+					if (!phaseStillOwned(reloadOwned)) {
+						switching = false;
+						return "continue";
+					}
+					try {
+						await Promise.resolve(pi.sendUserMessage(`/telegram-reload ${job.jobId}`, { expandPromptTemplates: true }));
+						return "switching";
+					} catch (error) {
+						switching = false;
+						await bridge.interruptCommand(job, "Reload command dispatch failed", `/reload failed: ${sanitizeError(error)}`);
+						await clearPhase();
+						await retryPendingReplies();
+						return "continue";
+					}
+				}
 				case "new":
 					if (!ctx.isIdle() || compacting || switching) {
 						await completeCommand(job, `${agentLabel} is busy; /new was not started.`);
@@ -806,7 +831,9 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		const recoverUncertainCommands = async (reason: string, ctx: ExtensionContext): Promise<void> => {
 			if (!bridge) return;
 			for (const job of bridge.uncertainCommands) {
-				if (job.command === "new" && reason === "new") {
+				if (job.command === "reload" && reason === "reload") {
+					await bridge.completeCommand(job, `Reloaded extensions, skills, prompts, themes, and context files.\nSession: ${ctx.sessionManager.getSessionId()}\n${contextText(ctx)}`);
+				} else if (job.command === "new" && reason === "new") {
 					await bridge.completeCommand(job, `Started a new session.\nSession: ${ctx.sessionManager.getSessionId()}\n${contextText(ctx)}`);
 					// Queued group and endpoint work ends visibly; a requesting agent is woken by the notice.
 					await bridge.interruptQueuedItems("Owner started a new session", `Not handled: the owner reset ${agentLabel}'s session.`);
@@ -1112,6 +1139,16 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 				await syncMediaEvents();
 				await reconcileMarkdown(ctx);
 				return { content: [{ type: "text", text: `Photo sent to the verified owner (message ${messageId}).` }], details: {} };
+			},
+		});
+
+		pi.registerCommand("telegram-reload", {
+			handler: async (args, commandCtx) => {
+				const jobId = args.trim();
+				if (!bridge?.uncertainCommands.some((candidate) => candidate.command === "reload" && candidate.jobId === jobId)) return;
+				// Reload is terminal for this handler. The new runtime reports the result.
+				await commandCtx.reload();
+				return;
 			},
 		});
 
