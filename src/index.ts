@@ -865,6 +865,10 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 				status: 200,
 				body: {
 					state: isBusy() ? "busy" : "idle",
+					model: (() => {
+						const model = generation === ownGeneration && !switching && !hostTransition ? currentContext?.model : undefined;
+						return model ? `${model.provider}/${model.id}` : null;
+					})(),
 					queue: bridge?.queueDepthByTier ?? { owner: 0, peer: 0 },
 					group: groupRuntime ? groupRuntime.state.state : "unconfigured",
 					tasks: bridge?.taskStatus ?? [],
