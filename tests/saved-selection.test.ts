@@ -1,0 +1,74 @@
+import assert from "node:assert/strict";
+import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { readSavedSelection } from "../src/preferences.ts";
+import { applySavedSelection, type ChatSelection } from "../src/selection.ts";
+
+async function settings(body: unknown) {
+	const root = await mkdtemp(join(tmpdir(), "saved-selection-"));
+	await mkdir(join(root, ".pi"));
+	await writeFile(join(root, ".pi", "settings.json"), JSON.stringify(body));
+	return root;
+}
+
+function control(current: ChatSelection, catalog: ChatSelection[], fail = false) {
+	let thinking = current.thinking ?? "off";
+	let model = current;
+	const calls: string[] = [];
+	return {
+		calls,
+		api: {
+			find: (provider: string, id: string) => catalog.find((item) => item.provider === provider && item.id === id),
+			current: () => model,
+			thinking: () => thinking,
+			async setModel(next: ChatSelection) {
+				calls.push(`model:${next.provider}/${next.id}`);
+				if (fail) return false;
+				model = next;
+				return true;
+			},
+			setThinkingLevel(level: string) {
+				calls.push(`thinking:${level}`);
+				thinking = level;
+			},
+		},
+	};
+}
+
+test("saved selection is distinct from the current chat model", async () => {
+	const root = await settings({ defaultProvider: "ollama", defaultModel: "gemma", defaultThinkingLevel: "low", modelThinkingLevels: { "ollama/gemma": "high" } });
+	assert.deepEqual(await readSavedSelection(root, ".pi"), { provider: "ollama", model: "gemma", thinking: "high" });
+	assert.equal(await readSavedSelection(await settings({ defaultProvider: "openai-codex" }), ".pi"), null);
+});
+
+test("local dispatch applies the saved pair and restores the chat selection", async () => {
+	const frontier = { provider: "openai-codex", id: "gpt", thinking: "off" };
+	const ollama = { provider: "ollama", id: "gemma", thinking: "high" };
+	const first = control(frontier, [frontier, ollama]);
+	const applied = await applySavedSelection({ provider: "ollama", model: "gemma", thinking: "high" }, "ollama", first.api);
+	assert.equal(applied.ok, true);
+	assert.deepEqual(first.calls, ["model:ollama/gemma", "thinking:high"]);
+	if (applied.ok) await applied.restore();
+	assert.equal(first.api.current()?.provider, "openai-codex");
+	assert.equal(first.api.thinking(), "off");
+
+	const second = control(ollama, [frontier, ollama]);
+	const opposite = await applySavedSelection({ provider: "openai-codex", model: "gpt", thinking: "medium" }, undefined, second.api);
+	assert.equal(opposite.ok, true);
+	if (opposite.ok) await opposite.restore();
+	assert.equal(second.api.current()?.provider, "ollama");
+});
+
+test("selection failure does not substitute the chat model", async () => {
+	const chat = { provider: "openai-codex", id: "gpt", thinking: "off" };
+	const missing = control(chat, [chat]);
+	assert.deepEqual(await applySavedSelection(null, "ollama", missing.api), { ok: false });
+	assert.deepEqual(missing.calls, []);
+	const refused = control(chat, [chat, { provider: "ollama", id: "gemma" }]);
+	assert.equal((await applySavedSelection({ provider: "ollama", model: "gemma", thinking: "low" }, "ollama", { ...refused.api, setModel: async () => false })).ok, false);
+	assert.equal(refused.api.current()?.provider, "openai-codex");
+	const original = await readFile(join(await settings({ defaultProvider: "ollama", defaultModel: "gemma", defaultThinkingLevel: "low" }), ".pi", "settings.json"), "utf8");
+	assert.match(original, /ollama/);
+});

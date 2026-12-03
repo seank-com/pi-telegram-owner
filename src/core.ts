@@ -199,6 +199,8 @@ export interface WorkItem {
 	idempotencyKey?: string;
 	/** Local instructions only. Omitted means queue-and-wait. */
 	admission?: "queue" | "idle";
+	/** Local instructions only. The saved provider that must still match at dispatch. */
+	requireSavedProvider?: string;
 	/** Images for the model, as paths relative to the group's shared root. */
 	images?: Array<{ path: string; mimeType: "image/jpeg" | "image/png" | "image/webp" }>;
 	timestamp: string;
@@ -273,7 +275,7 @@ export type JournalRecord =
 	| { type: "activity_started"; jobId: string; messageId: string; destination?: "private" | "group" }
 	| { type: "activity_cleared"; jobId: string; messageId: string; destination?: "private" | "group" }
 	| { type: "interrupted"; jobId: string; reason: string }
-	| { type: "work_skipped"; jobId: string; reason: "higher-priority"; timestamp: string };
+	| { type: "work_skipped"; jobId: string; reason: "higher-priority" | "saved-selection"; timestamp: string };
 
 export interface Job {
 	jobId: string;
@@ -406,10 +408,20 @@ function validateWorkItem(record: Extract<JournalRecord, { type: "work_item" }>)
 	const validMessageId = reply?.messageId === undefined || (Number.isSafeInteger(reply.messageId) && reply.messageId > 0);
 	const validReply = (reply?.kind === "private" && validMessageId) || reply?.kind === "none" || (reply?.kind === "group" && Number.isSafeInteger(reply.chatId) && (reply.messageId === undefined || (Number.isSafeInteger(reply.messageId) && reply.messageId > 0)) && validQuote((reply as { quote?: unknown }).quote));
 	if (record.admission !== undefined && (record.channel !== "endpoint" || (record.admission !== "queue" && record.admission !== "idle"))) throw new StateCorruptionError("Work item admission is invalid");
+	if (record.requireSavedProvider !== undefined && (record.channel !== "endpoint" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(record.requireSavedProvider))) throw new StateCorruptionError("Work item saved-provider constraint is invalid");
 	if (record.schemaVersion !== 1 || !/^[0-9a-f-]{36}$/i.test(record.itemId) || !["group", "endpoint", "private"].includes(record.channel) || !["owner", "peer"].includes(record.authority) || typeof record.sender !== "string" || !record.sender || typeof record.text !== "string" || !record.text || !validReply || (record.context !== undefined && (!Array.isArray(record.context) || record.context.some((line) => typeof line !== "string"))) || (record.idempotencyKey !== undefined && (typeof record.idempotencyKey !== "string" || !record.idempotencyKey)) || (record.images !== undefined && (!Array.isArray(record.images) || record.images.some((image) => !/^_attachments\/[0-9a-f]{64}\.(jpg|png|webp)$/.test(image?.path) || !["image/jpeg", "image/png", "image/webp"].includes(image?.mimeType)))) || !Number.isFinite(new Date(record.timestamp).valueOf())) throw new StateCorruptionError("Work item record is invalid");
 }
 
 export class StateCorruptionError extends Error {}
+
+/** A constrained local instruction was not queued because the saved selection did not qualify. */
+export class SavedSelectionRefused extends Error {
+	reason: "missing" | "provider";
+	constructor(reason: "missing" | "provider" = "missing") {
+		super(reason === "provider" ? "Saved provider does not satisfy requireSavedProvider" : "Saved selection is missing");
+		this.reason = reason;
+	}
+}
 
 /** An idle-only local instruction was not queued because work was already active or pending. */
 export class IdleAdmissionRefused extends Error {
@@ -938,7 +950,7 @@ export class TelegramOwnerBridge {
 	}
 
 	/** Durably admits a non-private work item. Repeating an item ID returns the original item. */
-	async admitItem(input: Omit<WorkItem, "itemId" | "timestamp"> & { itemId?: string }): Promise<{ item: WorkItem; duplicate: boolean }> {
+	async admitItem(input: Omit<WorkItem, "itemId" | "timestamp"> & { itemId?: string; savedSelectionEligible?: boolean; savedSelectionReason?: "missing" | "provider" }): Promise<{ item: WorkItem; duplicate: boolean }> {
 		const itemId = input.itemId ?? (input.idempotencyKey ? workItemIdForKey(input.channel, input.idempotencyKey) : randomUUID());
 		const existing = this.records.find((record): record is Extract<JournalRecord, { type: "work_item" }> => record.type === "work_item" && record.itemId === itemId);
 		if (existing) {
@@ -946,7 +958,8 @@ export class TelegramOwnerBridge {
 			return { item, duplicate: true };
 		}
 		if (input.admission === "idle" && this.hasPendingWork()) throw new IdleAdmissionRefused();
-		const { itemId: _ignored, ...fields } = input;
+		if (input.requireSavedProvider && input.savedSelectionEligible === false) throw new SavedSelectionRefused(input.savedSelectionReason ?? "missing");
+		const { itemId: _ignored, savedSelectionEligible: _eligible, savedSelectionReason: _reason, ...fields } = input;
 		const record: Extract<JournalRecord, { type: "work_item" }> = { type: "work_item", schemaVersion: 1, ...fields, itemId, timestamp: new Date(this.now()).toISOString() };
 		validateWorkItem(record);
 		await this.append(record);
@@ -1480,6 +1493,7 @@ export class TelegramOwnerBridge {
 		resolveItemImages?: (item: WorkItem) => Promise<ResolvedImage[]>,
 		/** Jobs whose destination is unavailable, such as a paused group, stay queued. */
 		canDispatch?: (job: Job) => boolean,
+		beforePrompt?: (job: Job) => Promise<"send" | "skip">,
 	): Promise<Job | undefined> {
 		if (this.active || this.stopped) return undefined;
 		await this.sealReadyBatches();
@@ -1488,6 +1502,10 @@ export class TelegramOwnerBridge {
 		const job = recover(this.records, this.now()).queued.find((candidate) =>
 			(!collectingPrivate || dispatchRank(candidate) === 0) && (canDispatch?.(candidate) ?? true));
 		if (!job) return undefined;
+		if (beforePrompt && await beforePrompt(job) === "skip") {
+			await this.append({ type: "work_skipped", jobId: job.jobId, reason: "saved-selection", timestamp: new Date(this.now()).toISOString() });
+			return undefined;
+		}
 		const archived = this.capturedMedia(job.jobId, "in").map((record) => record.attachment);
 		const captured = job.images.length ? await resolveImages?.(job.images, archived) : undefined;
 		if (job.images.length && !captured) throw new Error("No Telegram image resolver configured");

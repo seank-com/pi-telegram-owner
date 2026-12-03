@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -85,12 +86,16 @@ test("queuePort config is optional and must be a usable port", async (t) => {
 });
 
 function extensionHarness() {
+	const root = mkdtempSync(join(tmpdir(), "telegram-saved-"));
+	mkdirSync(join(root, ".pi"));
+	writeFileSync(join(root, ".pi", "settings.json"), JSON.stringify({ defaultProvider: "ollama", defaultModel: "test", defaultThinkingLevel: "low" }));
 	const journal = new MemoryJournal();
 	const calls: string[] = [];
 	const prompts: string[] = [];
 	let status = "";
 	let idle = true;
 	let model: { provider: string; id: string } | undefined;
+	let thinking = "off";
 	let onBatch: ((updates: TelegramUpdate[]) => Promise<number | undefined>) | undefined;
 	type Handler = (event: any, ctx: ExtensionContext) => unknown;
 	const handlers = new Map<string, Handler[]>();
@@ -98,6 +103,9 @@ function extensionHarness() {
 		on(name: string, handler: Handler) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
 		registerCommand() {}, registerTool() {},
 		sendUserMessage(text: string) { prompts.push(text); },
+		getThinkingLevel: () => thinking,
+		setThinkingLevel(level: string) { thinking = level; },
+		async setModel(next: { provider: string; id: string }) { model = next; return true; },
 	} as unknown as ExtensionAPI;
 	createTelegramOwnerExtension({ dependencies: {
 		journal, ownerUserId: OWNER, privateChatId: CHAT, agentLabel: "Agent", queuePort: 0,
@@ -107,7 +115,8 @@ function extensionHarness() {
 		async editActivity() {}, async deleteActivity(id) { calls.push(`delete:${id}`); },
 	} })(pi);
 	const ctx = {
-		cwd: PROJECT_ROOT, isIdle: () => idle,
+		cwd: root, isIdle: () => idle,
+		modelRegistry: { find: (provider: string, id: string) => ({ provider, id }) },
 		get model() { return model; },
 		sessionManager: { getSessionId: () => "endpoint", getBranch: () => [] },
 		ui: { setStatus: (_key: string, value?: string) => { status = value ?? ""; }, notify() {} },
@@ -116,7 +125,7 @@ function extensionHarness() {
 		for (const handler of handlers.get(name) ?? []) await handler(event, ctx);
 	};
 	return {
-		journal, calls, prompts, emit,
+		root, journal, calls, prompts, emit,
 		port: () => Number(/endpoint=127\.0\.0\.1:(\d+)/.exec(status)?.[1]),
 		status: () => status,
 		setIdle(value: boolean) { idle = value; },
@@ -172,7 +181,7 @@ test("an instruction is durably queued, runs as an owner-authority turn and repl
 	assert.equal(idleStatus.ownerActivity.lastOwnerMessageAt, null);
 	assert.equal(typeof idleStatus.ownerActivity.lastAgentMessageAt, "string");
 	const { ownerActivity: _sentActivity, ...idleRest } = idleStatus;
-	assert.deepEqual(idleRest, { model: null, state: "idle", queue: { owner: 0, peer: 0 }, group: "unconfigured", tasks:[{taskId:accepted.body.itemId,state:'completed',disposition:'completed',pending:[]}] });
+	assert.deepEqual(idleRest, { model: "ollama/test", thinking: "off", savedDefaultModel: "ollama/test", savedDefaultThinking: "low", state: "idle", queue: { owner: 0, peer: 0 }, group: "unconfigured", tasks:[{taskId:accepted.body.itemId,state:'completed',disposition:'completed',pending:[]}] });
 	await host.emit("session_shutdown", { type: "session_shutdown", reason: "exit" });
 	await assert.rejects(fetch(`http://127.0.0.1:${port}/status`), "the endpoint stops on shutdown");
 });
@@ -185,7 +194,7 @@ test("an instruction for nobody runs silently, and group requests are refused wi
 	const quiet = await post(port, "/queue", { kind: "instruction", reply: "none", text: "Refresh your notes." });
 	assert.equal(quiet.status, 202);
 	assert.equal(host.calls.length, 0, "an item with no reply destination gets no queued notice");
-	assert.deepEqual(await (await fetch(`http://127.0.0.1:${port}/status`)).json(), { model: null, state: "busy", queue: { owner: 1, peer: 0 }, group: "unconfigured", tasks: [], ownerActivity: { lastOwnerMessageAt: null, lastAgentMessageAt: null } });
+	assert.deepEqual(await (await fetch(`http://127.0.0.1:${port}/status`)).json(), { model: null, thinking: "off", savedDefaultModel: "ollama/test", savedDefaultThinking: "low", state: "busy", queue: { owner: 1, peer: 0 }, group: "unconfigured", tasks: [], ownerActivity: { lastOwnerMessageAt: null, lastAgentMessageAt: null } });
 	assert.equal((await post(port, "/queue", { kind: "instruction", reply: "group", text: "x" })).status, 409);
 	assert.equal((await post(port, "/queue", { kind: "group-message", messageId: 4 })).status, 409);
 	assert.equal((await post(port, "/queue", { kind: "instruction", reply: "private" })).status, 400);
@@ -200,6 +209,39 @@ test("an instruction for nobody runs silently, and group requests are refused wi
 	assert.equal(host.calls.some((call) => call.startsWith("reply:")), false);
 	assert.ok(host.journal.records.some((record) => record.type === "reply_sent" && "messageIds" in record && record.messageIds.length === 0));
 	await host.emit("session_shutdown", { type: "session_shutdown", reason: "exit" });
+});
+
+test("status keeps the current model separate from the saved default", async () => {
+	const host = extensionHarness();
+	await host.emit("session_start", { type: "session_start", reason: "startup" });
+	host.setModel({ provider: "openai-codex", id: "gpt" });
+	const status = await (await fetch(`http://127.0.0.1:${host.port()}/status`)).json();
+	assert.equal(status.model, "openai-codex/gpt");
+	assert.equal(status.savedDefaultModel, "ollama/test");
+	assert.equal(status.savedDefaultThinking, "low");
+	await host.emit("session_shutdown", { type: "session_shutdown", reason: "exit" });
+});
+
+test("a saved-provider constraint refuses enqueue when the default is missing and skips a later change", async () => {
+	const host = extensionHarness();
+	try {
+		await host.emit("session_start", { type: "session_start", reason: "startup" });
+		await writeFile(join(host.root, ".pi", "settings.json"), JSON.stringify({ defaultProvider: "openai-codex", defaultModel: "gpt", defaultThinkingLevel: "off" }));
+		const refused = await post(host.port(), "/queue", { kind: "instruction", reply: "none", text: "Do not queue.", requireSavedProvider: "ollama" });
+		assert.equal(refused.status, 409);
+		assert.equal(refused.body.reason, "provider");
+		assert.equal(host.journal.records.some((record) => record.type === "work_item"), false);
+		await writeFile(join(host.root, ".pi", "settings.json"), JSON.stringify({ defaultProvider: "ollama", defaultModel: "test", defaultThinkingLevel: "low" }));
+		host.setIdle(false);
+		assert.equal((await post(host.port(), "/queue", { kind: "instruction", reply: "none", text: "Wait.", requireSavedProvider: "ollama" })).status, 202);
+		await writeFile(join(host.root, ".pi", "settings.json"), JSON.stringify({ defaultProvider: "openai-codex", defaultModel: "gpt", defaultThinkingLevel: "off" }));
+		host.setIdle(true);
+		await host.emit("agent_settled", { type: "agent_settled" });
+		assert.equal(host.prompts.length, 0);
+		assert.equal(host.journal.records.some((record) => record.type === "work_skipped" && record.reason === "saved-selection"), true);
+	} finally {
+		await host.emit("session_shutdown", { type: "session_shutdown", reason: "exit" });
+	}
 });
 
 test("an idle-only instruction is refused without a queue receipt when work is pending", async () => {

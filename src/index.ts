@@ -27,11 +27,14 @@ import {
 	type ArchivedTelegramAttachment,
 	type ResolvedArchivedImage,
 	IdleAdmissionRefused,
+	SavedSelectionRefused,
 	TelegramOwnerBridge,
 	type TelegramImageRef,
 	type TelegramUpdate,
 } from "./core.ts";
 import { parseQueueRequest, postToPeer, QUEUE_ENDPOINT_HOST, startQueueEndpoint, type QueueEndpoint, type QueueEndpointHandlers } from "./endpoint.ts";
+import { readSavedSelection } from "./preferences.ts";
+import { applySavedSelection } from "./selection.ts";
 import { GroupSendParameters } from './work.ts';
 import { GroupJournal, type GroupJournalOptions } from "./group-journal.ts";
 import { GroupRuntime, type GroupRuntimeOptions, type GroupTelegramApi } from "./group-runtime.ts";
@@ -200,6 +203,7 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		let lastGroupError: string | undefined;
 		let compacting = false;
 		let switching = false;
+		let restoreSelection: (() => Promise<void>) | undefined;
 		const COMPACTING_TEXT = "Compacting";
 		const commandReceipt = {
 			compact: "Compaction requested...",
@@ -443,6 +447,13 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 			await syncMediaEvents();
 		};
 
+		const selectionControl = (ctx: ExtensionContext) => ({
+			find: (provider: string, id: string) => ctx.modelRegistry?.find(provider, id),
+			current: () => ctx.model,
+			thinking: () => pi.getThinkingLevel?.(),
+			setModel: (model: { provider: string; id: string }) => pi.setModel?.(model as never) ?? Promise.resolve(false),
+			setThinkingLevel: (level: string) => { pi.setThinkingLevel?.(level as never); },
+		});
 		const dispatchIfIdle = async (ctx: ExtensionContext): Promise<void> => {
 			if (!bridge || bridge.pendingReplyCount > 0 || compacting || switching || !ctx.isIdle()) return;
 			await bridge.dispatchNext(
@@ -468,7 +479,19 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 					return images;
 				},
 				(job) => job.item?.reply.kind !== "group" || Boolean(groupRuntime?.verified),
-			);
+				async (job) => {
+					if (job.item?.channel !== "endpoint") return "send";
+					const saved = await readSavedSelection(ctx.cwd, CONFIG_DIR_NAME).catch(() => null);
+					const applied = await applySavedSelection(saved, job.item.requireSavedProvider, selectionControl(ctx));
+					if (!applied.ok) return "skip";
+					restoreSelection = applied.restore;
+					return "send";
+				},
+			).catch(async (error) => {
+				await restoreSelection?.();
+				restoreSelection = undefined;
+				throw error;
+			});
 			updateStatus();
 		};
 
@@ -886,16 +909,20 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 				if (request.kind === "group-message") return group!.acceptWakeUp(request.messageId);
 				const reply = request.reply === "group" ? { kind: "group" as const, chatId: group!.config.chatId } : { kind: request.reply };
 				try {
-					const admitted = await serialized(async () => (generation === ownGeneration && bridge ? admitAndDispatch({ channel: "endpoint", authority: "owner", sender: request.source, text: request.text, reply, ...(request.admission ? { admission: request.admission } : {}), ...(request.id ? { idempotencyKey: request.id } : {}) }) : undefined));
+					const saved = await readSavedSelection(currentContext?.cwd ?? "", CONFIG_DIR_NAME).catch(() => null);
+					const admitted = await serialized(async () => (generation === ownGeneration && bridge ? admitAndDispatch({ channel: "endpoint", authority: "owner", sender: request.source, text: request.text, reply, ...(request.admission ? { admission: request.admission } : {}), ...(request.requireSavedProvider ? { requireSavedProvider: request.requireSavedProvider, savedSelectionEligible: saved?.provider === request.requireSavedProvider, savedSelectionReason: saved ? "provider" as const : "missing" as const } : {}), ...(request.id ? { idempotencyKey: request.id } : {}) }) : undefined));
 					if (!admitted) return { status: 503, body: { error: "The agent's Telegram transport is not running" } };
 					return { status: 202, body: { itemId: admitted.item.itemId, duplicate: admitted.duplicate } };
 				} catch (error) {
 					if (error instanceof IdleAdmissionRefused) return { status: 409, body: { error: error.message } };
+					if (error instanceof SavedSelectionRefused) return { status: 409, body: { error: error.message, reason: error.reason } };
 					throw error;
 				}
 			},
 			coordinate: async (body) => (groupRuntime ? groupRuntime.acceptCoordination(body) : { status: 409, body: { error: "The group chat is not configured" } }),
-			status: async () => ({
+			status: async () => {
+				const saved = await readSavedSelection(currentContext?.cwd ?? "", CONFIG_DIR_NAME).catch(() => null);
+				return {
 				status: 200,
 				body: {
 					state: isBusy() ? "busy" : "idle",
@@ -903,12 +930,16 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 						const model = generation === ownGeneration && !switching && !hostTransition ? currentContext?.model : undefined;
 						return model ? `${model.provider}/${model.id}` : null;
 					})(),
+					thinking: generation === ownGeneration && !switching && !hostTransition ? pi.getThinkingLevel?.() ?? null : null,
+					savedDefaultModel: saved ? `${saved.provider}/${saved.model}` : null,
+					savedDefaultThinking: saved?.thinking ?? null,
 					queue: bridge?.queueDepthByTier ?? { owner: 0, peer: 0 },
 					group: groupRuntime ? groupRuntime.state.state : "unconfigured",
 					tasks: bridge?.taskStatus ?? [],
 					ownerActivity: bridge?.ownerActivity ?? { lastOwnerMessageAt: null, lastAgentMessageAt: null },
 				},
-			}),
+			};
+			},
 		});
 
 		let groupRefreshTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1413,6 +1444,8 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 					}
 				}
 				await typingStopped;
+				await restoreSelection?.();
+				restoreSelection = undefined;
 				await retryPendingReplies();
 				await dispatchIfIdle(ctx);
 				await postQueuedNotices();
@@ -1497,6 +1530,8 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 			runtimeDependencies = undefined;
 			if (close) await close().catch((error) => noteError(error));
 			ctx.ui.setStatus("telegram-owner", undefined);
+			await restoreSelection?.();
+			restoreSelection = undefined;
 			currentContext = undefined;
 		});
 	};

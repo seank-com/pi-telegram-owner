@@ -966,7 +966,7 @@ the private chat while delivery keeps retrying.
     "source": "label", "id": "optional idempotency key", "admission": "queue" | "idle"}`
     from local automation: an owner-authority instruction in the third dispatch
     order. The final reply goes to the private chat, the group, or nowhere.
-    Omitted `admission` means queue-and-wait. `idle` refuses without a journal
+    Omitted `admission` means queue-and-wait. Optional `requireSavedProvider` is an eligibility constraint, not a model override. A queued local instruction with no override runs the saved project selection, then restores the prior chat selection without writing defaults. If that selection cannot be verified or applied, or the constraint no longer matches, the instruction ends with `work_skipped` reason `saved-selection` and no prompt. `idle` refuses without a journal
     record or Telegram notice when a turn is active, work is already queued,
     a command is pending, or a private batch is still open. If higher-priority
     work arrives after that admission and before it starts, the instruction is
@@ -988,7 +988,7 @@ the private chat while delivery keeps retrying.
   current session's live `provider/model` string, not a saved default. It is
   `null` when there is no current model, the endpoint's session generation no
   longer matches, a session switch is in progress, or a host transition is open.
-  `ownerActivity` is
+  `model` remains the current chat model. `thinking` is the current thinking level. `savedDefaultModel` is the persisted `provider/model` that a local instruction will run, or null when that selection cannot be verified. `savedDefaultThinking` is the persisted thinking level for that same selection. These are separate from the current chat selection. `ownerActivity` is
   a separate facts-only object. A successful response includes it:
 
   ```json

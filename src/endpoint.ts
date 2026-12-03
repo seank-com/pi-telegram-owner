@@ -27,6 +27,7 @@ export interface QueueInstruction {
 	source: string;
 	id?: string;
 	admission?: "queue" | "idle";
+	requireSavedProvider?: string;
 }
 
 export interface GroupMessageWakeUp {
@@ -38,7 +39,7 @@ export type QueueRequest = QueueInstruction | GroupMessageWakeUp;
 
 export const DEFAULT_INSTRUCTION_SOURCE = "local automation";
 
-const INSTRUCTION_KEYS = new Set(["kind", "text", "reply", "source", "id", "admission"]);
+const INSTRUCTION_KEYS = new Set(["kind", "text", "reply", "source", "id", "admission", "requireSavedProvider"]);
 
 /** Validates a POST /queue body, rejecting unknown fields so caller typos are visible. */
 export function parseQueueRequest(body: unknown): { ok: true; value: QueueRequest } | { ok: false; error: string } {
@@ -57,6 +58,7 @@ export function parseQueueRequest(body: unknown): { ok: true; value: QueueReques
 	if (value.source !== undefined && (typeof value.source !== "string" || !value.source.trim())) return { ok: false, error: "source must be a non-empty string when given" };
 	if (value.id !== undefined && (typeof value.id !== "string" || !value.id.trim())) return { ok: false, error: "id must be a non-empty string when given" };
 	if (value.admission !== undefined && value.admission !== "queue" && value.admission !== "idle") return { ok: false, error: "admission must be \"queue\" or \"idle\" when given" };
+	if (value.requireSavedProvider !== undefined && (typeof value.requireSavedProvider !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value.requireSavedProvider))) return { ok: false, error: "requireSavedProvider must be a provider name when given" };
 	return {
 		ok: true,
 		value: {
@@ -66,6 +68,7 @@ export function parseQueueRequest(body: unknown): { ok: true; value: QueueReques
 			source: typeof value.source === "string" ? value.source.trim() : DEFAULT_INSTRUCTION_SOURCE,
 			...(typeof value.id === "string" ? { id: value.id } : {}),
 			...(value.admission === "queue" || value.admission === "idle" ? { admission: value.admission } : {}),
+			...(typeof value.requireSavedProvider === "string" ? { requireSavedProvider: value.requireSavedProvider } : {}),
 		},
 	};
 }
