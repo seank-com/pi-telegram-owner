@@ -35,8 +35,7 @@ export async function applySavedSelection(
 		if (priorThinking) control.setThinkingLevel(priorThinking);
 	};
 	try {
-		const changed = await control.setModel(model);
-		if (changed === false) return { ok: false };
+		if (!await control.setModel(model)) return { ok: false };
 		applied = true;
 		control.setThinkingLevel(saved.thinking);
 		if (control.thinking() !== saved.thinking) {
@@ -45,6 +44,8 @@ export async function applySavedSelection(
 		}
 		return { ok: true, restore };
 	} catch {
+		const current = control.current();
+		applied ||= current?.provider !== prior?.provider || current?.id !== prior?.id || control.thinking() !== priorThinking;
 		await restore();
 		return { ok: false };
 	}

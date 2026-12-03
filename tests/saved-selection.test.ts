@@ -82,6 +82,26 @@ test("a cancelled apply restores only after the host accepts the model", async (
 	assert.equal(after.api.thinking(), "off");
 });
 
+test("a host error after changing the model restores chat before refusing the prompt", async () => {
+	const chat = { provider: "openai-codex", id: "gpt", thinking: "off" };
+	const saved = { provider: "ollama", id: "gemma" };
+	const host = control(chat, [chat, saved]);
+	const partial = {
+		...host.api,
+		async setModel(next: ChatSelection) {
+			await host.api.setModel(next);
+			if (next === saved) {
+				host.api.setThinkingLevel("high");
+				throw new Error("model event failed");
+			}
+			return true;
+		},
+	};
+	assert.equal((await applySavedSelection({ provider: "ollama", model: "gemma", thinking: "low" }, "ollama", partial)).ok, false);
+	assert.equal(host.api.current(), chat);
+	assert.equal(host.api.thinking(), "off");
+});
+
 test("selection failure does not substitute the chat model", async () => {
 	const chat = { provider: "openai-codex", id: "gpt", thinking: "off" };
 	const missing = control(chat, [chat]);
