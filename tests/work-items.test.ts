@@ -107,6 +107,24 @@ test("idle-only local work refuses when work is pending and skips quietly if hig
 	assert.equal((await recovered.admitItem({ ...automation("again", { kind: "none" }, "idle-1"), admission: "idle" })).duplicate, true);
 });
 
+test("private collection skips idle work and holds lower tiers until the owner batch is ready", async () => {
+	let now = 1_700_000_000_000;
+	const bridge = new TelegramOwnerBridge(new MemoryJournal(), OWNER, CHAT, { now: () => now });
+	await bridge.initialize();
+	const idle = await bridge.admitItem({ ...automation("idle instruction", { kind: "none" }), admission: "idle" });
+	await bridge.ingestBatch([ownerText(12, "x".repeat(2000))]);
+	await bridge.admitItem(peerRequest("peer waiting", 3));
+	assert.notEqual(bridge.nextBatchReadyDelayMs, undefined);
+	const sends: string[] = [];
+	assert.equal(await bridge.dispatchNext("session", text => { sends.push(text); }), undefined);
+	assert.deepEqual(sends, []);
+	assert.ok(bridge.journalRecords.some(record => record.type === "work_skipped" && record.jobId === idle.item.itemId));
+	now += bridge.nextBatchReadyDelayMs!;
+	await bridge.dispatchNext("session", text => { sends.push(text); });
+	assert.equal(sends.length, 1);
+	assert.match(sends[0]!, /x{2000}/);
+});
+
 test("item markers are distinct from private markers and carry the envelope", async () => {
 	const bridge = new TelegramOwnerBridge(new MemoryJournal(), OWNER, CHAT, { inboundQuietWindowMs: 0 });
 	await bridge.initialize();

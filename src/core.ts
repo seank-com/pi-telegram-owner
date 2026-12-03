@@ -914,9 +914,10 @@ export class TelegramOwnerBridge {
 
 	private async skipSupersededIdleWork(): Promise<void> {
 		const queued = recover(this.records, this.now()).queued;
+		const collectingPrivate = this.nextBatchReadyDelayMs !== undefined;
 		for (const job of queued) {
 			if (job.item?.admission !== "idle") continue;
-			if (!queued.some((other) => other.jobId !== job.jobId && dispatchRank(other) < dispatchRank(job))) continue;
+			if (!collectingPrivate && !queued.some((other) => other.jobId !== job.jobId && dispatchRank(other) < dispatchRank(job))) continue;
 			await this.append({ type: "work_skipped", jobId: job.jobId, reason: "higher-priority", timestamp: new Date(this.now()).toISOString() });
 		}
 	}
@@ -1483,7 +1484,9 @@ export class TelegramOwnerBridge {
 		if (this.active || this.stopped) return undefined;
 		await this.sealReadyBatches();
 		await this.skipSupersededIdleWork();
-		const job = recover(this.records, this.now()).queued.find((candidate) => canDispatch?.(candidate) ?? true);
+		const collectingPrivate = this.nextBatchReadyDelayMs !== undefined;
+		const job = recover(this.records, this.now()).queued.find((candidate) =>
+			(!collectingPrivate || dispatchRank(candidate) === 0) && (canDispatch?.(candidate) ?? true));
 		if (!job) return undefined;
 		const archived = this.capturedMedia(job.jobId, "in").map((record) => record.attachment);
 		const captured = job.images.length ? await resolveImages?.(job.images, archived) : undefined;
