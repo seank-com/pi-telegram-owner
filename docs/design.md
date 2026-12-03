@@ -113,7 +113,8 @@ setters. The controls and recovery contract are detailed below.
 
 `GroupRuntime` records/routes owner group updates and receives peer wake-ups
 through `endpoint.ts`; local automation enters through the same endpoint's
-instruction route. Admitted work joins the same bridge and Pi session as private
+instruction route. A sister can also queue a follow-up from her active turn.
+That admission does not use the instruction route. Admitted work joins the same bridge and Pi session as private
 work. Group messages also enter `GroupJournal`, which owns room history and
 claim coordination. Task authority, priority, dependency state and the pinned
 reply destination determine execution and output; sharing a session does not
@@ -341,7 +342,7 @@ is named. This is not an exhaustive inventory of every protocol/library bound.
 
 | Restriction | Why (what failure does it prevent) |
 | --- | --- |
-| Pending dispatch order is private owner, then an owner group message, then routed sister messages, then local automation. Local `admission: "idle"` refuses without enqueue when work is already active or pending, and a later higher-priority item terminally skips it before start. No timer and no Telegram notice. Location: `src/core.ts` `dispatchRank`, `admitItem`, `dispatchNext`. Approval: Sean approved this first slice in the group request carried as message 2048. The owner-group slot between private and sister was not named there; it is kept so owner authority is not demoted, and it is flagged for review. Status counters remain `owner` and `peer`. | Prevents local automation from running ahead of private owner messages or routed sister messages, and prevents an idle-only instruction from starting after higher-priority work has arrived. |
+| Pending dispatch order is private owner, then an owner group message, then routed sister messages, then local automation. A follow-up from the active turn is automation-lane work. It inherits that turn's authority, channel, and reply destination, including none, and is admitted by `queueFollowUp`, not `POST /queue`. The tool accepts text and optional model/thinking only. Local `admission: "idle"` refuses without enqueue when work is already active or pending, and a later higher-priority item terminally skips it before start. No timer and no Telegram notice. Location: `src/core.ts` `dispatchRank`, `admitItem`, `queueFollowUp`, `dispatchNext`; `src/index.ts` `telegram_queue_followup`. Approval: Sean approved the dispatch slice in the group request carried as message 2048, and the follow-up tool in the group request carried as message 2075. The owner-group slot between private and sister was not named in 2048; it is kept so owner authority is not demoted, and it is flagged for review. Status counters remain `owner` and `peer`, not the three dispatch orders. | Prevents local automation, including a self-queued follow-up, from running ahead of private owner messages or routed sister messages, and prevents an idle-only instruction from starting after higher-priority work has arrived. A follow-up cannot widen the active turn's audience by choosing authority or destination. |
 | Reconnect backoff: base `min(30000,1000*2**min(failures,5))`, multiplier 0.75-1.25, capped 30,000 ms. Location: `src/runtime.ts:reconnectDelay`. | Current retry scheduling after poll failure. Approval for this policy/formula is not established by its age or tests. |
 | Archive mutation requires the existing exclusive file lock in `TelegramMarkdownProjector` / `PollerLock`; cooperating live projection and media synchronization on one instance queue behind the same mutation chain. No retry timer or new deadline. | Prevents competing manifest/media-event writes and preserves canonical predecessor integrity. Same-instance ordering retains the existing exclusive-write contract without a new admission cap; queued calls check cancellation before starting. The original specific lock-policy approval reference is not established. |
 | Active-step elapsed display: first suffix at 30,000 ms, updated every 30,000 ms. Locations: `TelegramStepClock` / activity worker in `src/runtime.ts` and command phases in `src/index.ts`; fixed by component maintainers. Approved by Sean on 2026-11-16 for visibility of time on an unchanged displayed step. | Shows `[HH:MM:SS]` without a deadline, whole-turn timer, automatic cancellation or new retry policy. Successful substantive status changes reset the clock; timer edits and duplicate statuses do not. Stops with the activity/phase lifecycle. |
@@ -419,8 +420,11 @@ Authority follows the authenticated sender, never message text:
 
 Pending dispatch has three named orders, first in, first out within each.
 Private owner messages run first. Routed sister messages run second. Local
-automation runs third, including a future self-queue; this slice does not add
-one. An owner message in the group is not named by that split. It stays after
+automation runs third. A follow-up queued from the active turn is in that third
+order. It inherits the active turn's authority, channel, sender, and reply
+destination, including no reply. It does not inherit the parent's task or
+obligation, and the tool accepts no destination or authority. Optional model
+and thinking use the same saved-default path as a local instruction. An owner message in the group is not named by that split. It stays after
 private owner messages and before sister messages so owner authority is not
 demoted. `GET /status` still reports two counters, `owner` and `peer`; those
 are not the three dispatch orders. An active turn is never interrupted.

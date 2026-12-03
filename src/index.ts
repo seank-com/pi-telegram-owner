@@ -33,7 +33,7 @@ import {
 } from "./core.ts";
 import { parseQueueRequest, postToPeer, QUEUE_ENDPOINT_HOST, startQueueEndpoint, type QueueEndpoint, type QueueEndpointHandlers } from "./endpoint.ts";
 import { readSavedSelection } from "./preferences.ts";
-import { applySavedSelection } from "./selection.ts";
+import { applySavedSelection, savedSelectionForJob } from "./selection.ts";
 import { GroupSendParameters } from './work.ts';
 import { GroupJournal, type GroupJournalOptions } from "./group-journal.ts";
 import { GroupRuntime, type GroupRuntimeOptions, type GroupTelegramApi } from "./group-runtime.ts";
@@ -479,13 +479,12 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 				},
 				(job) => job.item?.reply.kind !== "group" || Boolean(groupRuntime?.verified),
 				async (job) => {
-					if (job.item?.channel !== "endpoint") return "send";
+					if (job.item?.channel !== "endpoint" && job.item?.followUp !== true) return "send";
 					const saved = await readSavedSelection(ctx.cwd, CONFIG_DIR_NAME).catch(() => null);
-					const explicit = job.item.model?.split("/");
-					const provider = explicit?.[0] || saved?.provider;
-					const model = explicit?.slice(1).join("/") || saved?.model;
-					const thinking = job.item.thinking ?? saved?.thinking;
-					const applied = provider && model && thinking ? await applySavedSelection({ provider, model, thinking }, selectionControl(ctx)) : { ok: false as const };
+					const choice = savedSelectionForJob(job, saved);
+					if (choice === "chat") return "send";
+					if (choice === "fail") return "fail";
+					const applied = await applySavedSelection(choice, selectionControl(ctx));
 					if (!applied.ok) return "fail";
 					restoreSelection = applied.restore;
 					return "send";
@@ -1142,6 +1141,39 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		pi.on("model_select", () => { selectors?.invalidate(); });
 		pi.on("thinking_level_select", () => { selectors?.invalidate(); });
 		registerTelegramTimelineTool(pi, () => runtimeDependencies?.markdownProjector);
+
+		pi.registerTool({
+			name: "telegram_queue_followup",
+			label: "Queue follow-up",
+			description: "Queue a durable follow-up from this active turn. It runs after the current turn, in the automation lane, and inherits this turn's authority and reply destination, including no reply. Optional model is provider/model and optional thinking is a known level; omitted choices use the saved project default. Destination and authority cannot be chosen.",
+			promptSnippet: "Queue a follow-up that inherits this turn's audience",
+			promptGuidelines: [
+				"Use this only to continue your own active turn after it finishes. The follow-up does not complete or replace the current task.",
+				"Do not set a destination, authority, or admission. Those come from the active turn and cannot be overridden.",
+			],
+			parameters: {
+				type: "object",
+				properties: {
+					text: { type: "string", minLength: 1, description: "Follow-up instruction" },
+					model: { type: "string", description: "Optional provider/model; omitted uses the saved default" },
+					thinking: { type: "string", enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"], description: "Optional thinking level; omitted uses the saved default" },
+				},
+				required: ["text"],
+				additionalProperties: false,
+			} as any,
+			executionMode: "sequential",
+			execute: async (toolCallId, params, _signal, _onUpdate, ctx) => {
+				if (!bridge || bridge.status !== "running") throw new Error("telegram_queue_followup is only available during an active turn");
+				const request = params as { text?: string; model?: string; thinking?: string };
+				if (typeof request.text !== "string" || !request.text.trim()) throw new Error("text is required");
+				if (request.model !== undefined && !/^[^/\s]+\/[^\s]+$/.test(request.model)) throw new Error("model must be provider/model");
+				if (request.thinking !== undefined && !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(request.thinking)) throw new Error("thinking must be a known level");
+				const result = await bridge.queueFollowUp(toolCallId, { text: request.text, ...(request.model ? { model: request.model } : {}), ...(request.thinking ? { thinking: request.thinking } : {}) });
+				await dispatchIfIdle(ctx);
+				await postQueuedNotices();
+				return { content: [{ type: "text", text: result.duplicate ? `Follow-up already queued (${result.item.itemId}).` : `Queued follow-up ${result.item.itemId}. It runs after this turn.` }], details: { itemId: result.item.itemId, duplicate: result.duplicate } };
+			},
+		});
 
 		pi.registerTool({
 			name: "telegram_send_photo",

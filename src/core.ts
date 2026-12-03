@@ -203,6 +203,8 @@ export interface WorkItem {
 	model?: string;
 	/** Local instructions only. Explicit thinking level; omitted uses the saved default. */
 	thinking?: string;
+	/** Queued from the active turn. Runs in the automation lane and keeps that turn's audience. */
+	followUp?: true;
 	/** Images for the model, as paths relative to the group's shared root. */
 	images?: Array<{ path: string; mimeType: "image/jpeg" | "image/png" | "image/webp" }>;
 	timestamp: string;
@@ -410,8 +412,10 @@ function validateWorkItem(record: Extract<JournalRecord, { type: "work_item" }>)
 	const validMessageId = reply?.messageId === undefined || (Number.isSafeInteger(reply.messageId) && reply.messageId > 0);
 	const validReply = (reply?.kind === "private" && validMessageId) || reply?.kind === "none" || (reply?.kind === "group" && Number.isSafeInteger(reply.chatId) && (reply.messageId === undefined || (Number.isSafeInteger(reply.messageId) && reply.messageId > 0)) && validQuote((reply as { quote?: unknown }).quote));
 	if (record.admission !== undefined && (record.channel !== "endpoint" || (record.admission !== "queue" && record.admission !== "idle"))) throw new StateCorruptionError("Work item admission is invalid");
-	if (record.model !== undefined && (record.channel !== "endpoint" || !/^[^/\s]+\/[^\s]+$/.test(record.model))) throw new StateCorruptionError("Work item model is invalid");
-	if (record.thinking !== undefined && (record.channel !== "endpoint" || !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(record.thinking))) throw new StateCorruptionError("Work item thinking is invalid");
+	if (record.followUp !== undefined && record.followUp !== true) throw new StateCorruptionError("Work item follow-up is invalid");
+	const selectionItem = record.channel === "endpoint" || record.followUp === true;
+	if (record.model !== undefined && (!selectionItem || !/^[^/\s]+\/[^\s]+$/.test(record.model))) throw new StateCorruptionError("Work item model is invalid");
+	if (record.thinking !== undefined && (!selectionItem || !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(record.thinking))) throw new StateCorruptionError("Work item thinking is invalid");
 	if (record.schemaVersion !== 1 || !/^[0-9a-f-]{36}$/i.test(record.itemId) || !["group", "endpoint", "private"].includes(record.channel) || !["owner", "peer"].includes(record.authority) || typeof record.sender !== "string" || !record.sender || typeof record.text !== "string" || !record.text || !validReply || (record.context !== undefined && (!Array.isArray(record.context) || record.context.some((line) => typeof line !== "string"))) || (record.idempotencyKey !== undefined && (typeof record.idempotencyKey !== "string" || !record.idempotencyKey)) || (record.images !== undefined && (!Array.isArray(record.images) || record.images.some((image) => !/^_attachments\/[0-9a-f]{64}\.(jpg|png|webp)$/.test(image?.path) || !["image/jpeg", "image/png", "image/webp"].includes(image?.mimeType)))) || !Number.isFinite(new Date(record.timestamp).valueOf())) throw new StateCorruptionError("Work item record is invalid");
 }
 
@@ -426,6 +430,7 @@ export class IdleAdmissionRefused extends Error {
 
 /** Pending dispatch order: private owner, then owner group, then sisters, then local automation. */
 export function dispatchRank(job: Job): number {
+	if (job.item?.followUp) return 3;
 	if (!job.item || job.item.channel === "private") return 0;
 	if (job.item.channel === "group" && job.item.authority === "owner") return 1;
 	if (job.item.authority === "peer") return 2;
@@ -963,6 +968,31 @@ export class TelegramOwnerBridge {
 		await this.append(record);
 		const { type: _type, schemaVersion: _schemaVersion, ...item } = record;
 		return { item, duplicate: false };
+	}
+
+	/** Queue a follow-up from the active turn. It inherits that turn's audience and does not use the queue endpoint. */
+	async queueFollowUp(toolCallId: string, input: { text: string; model?: string; thinking?: string }): Promise<{ item: WorkItem; duplicate: boolean }> {
+		const parent = this.active;
+		if (!parent || this.status !== "running" || parent.command) throw new Error("A follow-up can only be queued during an active turn");
+		if (!toolCallId || !input.text.trim()) throw new Error("A follow-up needs the tool call and text");
+		const audience = parent.item ?? {
+			channel: "private" as const,
+			authority: "owner" as const,
+			sender: "the owner",
+			reply: parent.messageId > 0 ? { kind: "private" as const, messageId: parent.messageId } : { kind: "private" as const },
+		};
+		return this.admitItem({
+			channel: audience.channel,
+			authority: audience.authority,
+			sender: audience.sender,
+			text: input.text,
+			reply: audience.reply,
+			followUp: true,
+			context: ["Follow-up queued from the active turn."],
+			idempotencyKey: `self-queue:${toolCallId}`,
+			...(input.model ? { model: input.model } : {}),
+			...(input.thinking ? { thinking: input.thinking } : {}),
+		});
 	}
 
 	get pendingCommands(): Job[] {

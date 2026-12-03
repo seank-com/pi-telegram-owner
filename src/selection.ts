@@ -14,6 +14,20 @@ export interface SelectionControl {
 	setThinkingLevel(level: string): void;
 }
 
+/** The pair a local instruction or active-turn follow-up applies. Chat means this job does not switch. */
+export function savedSelectionForJob(
+	job: { item?: { channel?: string; followUp?: boolean; model?: string; thinking?: string } },
+	saved: { provider: string; model: string; thinking: string } | null,
+): { provider: string; model: string; thinking: string } | "chat" | "fail" {
+	if (job.item?.channel !== "endpoint" && job.item?.followUp !== true) return "chat";
+	const explicit = job.item.model?.split("/");
+	const provider = explicit?.[0] || saved?.provider;
+	const model = explicit?.slice(1).join("/") || saved?.model;
+	const thinking = job.item.thinking ?? saved?.thinking;
+	if (!provider || !model || !thinking) return "fail";
+	return { provider, model, thinking };
+}
+
 /** Apply an explicit or saved selection. Never writes project defaults and never substitutes the chat model. */
 export async function applySavedSelection(
 	saved: SavedSelection | null,
