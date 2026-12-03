@@ -44,7 +44,7 @@ test("the parent finishes before its follow-up, and owner work still comes first
 	await bridge.admitItem(peerNone("parent"));
 	await start(bridge);
 	const queued = await bridge.queueFollowUp("tool-1", { text: "child", model: "ollama/gemma", thinking: "low" });
-	assert.equal(dispatchRank({ ...bridge.activeJob!, item: queued.item }), 3);
+	assert.equal(dispatchRank({ ...bridge.activeJob!, item: queued.item }), 2);
 	assert.equal(await bridge.dispatchNext("session", () => {}), undefined);
 	bridge.captureAgentEnd("parent done");
 	await bridge.settle(async () => "1", () => async () => "2");
@@ -60,7 +60,26 @@ test("the parent finishes before its follow-up, and owner work still comes first
 		bridge.captureAgentEnd("done");
 		await bridge.settle(async () => "1", () => async () => "2");
 	}
-	assert.deepEqual(order, ["owner next", "peer next", "child"]);
+	assert.deepEqual(order, ["owner next", "child", "peer next"]);
+});
+
+test("a private follow-up joins the back of the private lane in the same session", async () => {
+	const journal = new MemoryJournal();
+	const bridge = new TelegramOwnerBridge(journal, OWNER, CHAT, { inboundQuietWindowMs: 0 });
+	await bridge.initialize();
+	await bridge.ingestBatch([ownerText(1, "question one"), ownerText(2, "question two"), ownerText(3, "question three")]);
+	const order: string[] = [];
+	for (let index = 0; index < 4; index++) {
+		let prompt = "";
+		await bridge.dispatchNext("session", text => { prompt = text; });
+		order.push(prompt.split("\n").at(-1)!);
+		bridge.observeInput("extension", prompt);
+		assert.equal(await bridge.beforeAgentStart(prompt, "session"), true);
+		if (index === 1) await bridge.queueFollowUp("tool-q2", { text: "finish question two" });
+		bridge.captureAgentEnd("done");
+		await bridge.settle(async () => "1", () => async () => "2");
+	}
+	assert.deepEqual(order, ["question one", "question two", "question three", "finish question two"]);
 });
 
 test("a peer follow-up inherits no-reply scope and survives restart without completing the parent", async () => {
@@ -89,7 +108,7 @@ test("a peer follow-up inherits no-reply scope and survives restart without comp
 	assert.equal(recovered.queued[0]?.item?.authority, "peer");
 	assert.deepEqual(recovered.queued[0]?.item?.reply, { kind: "none" });
 	assert.equal(recovered.queued[0]?.item?.thinking, "medium");
-	assert.equal(dispatchRank(recovered.queued[0]!), 3);
+	assert.equal(dispatchRank(recovered.queued[0]!), 2);
 	assert.equal(recover(journal.records).queued[0]?.item?.taskId, undefined);
 	assert.equal(parseQueueRequest({ kind: "instruction", text: "no", reply: "private", followUp: true }).ok, false);
 	const other = new TelegramOwnerBridge(journal, OWNER, CHAT, { inboundQuietWindowMs: 0 });

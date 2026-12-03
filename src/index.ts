@@ -1145,11 +1145,11 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		pi.registerTool({
 			name: "telegram_queue_followup",
 			label: "Queue follow-up",
-			description: "Queue a durable follow-up from this active turn. It runs after the current turn, in the automation lane, and inherits this turn's authority and reply destination, including no reply. Optional model is provider/model and optional thinking is a known level; omitted choices use the saved project default. Destination and authority cannot be chosen.",
+			description: "Queue a durable follow-up from this active turn. It joins the back of this turn's priority lane and inherits this turn's authority and reply destination, including no reply. Optional model is provider/model and optional thinking is a known level; omitted choices use the saved project default. Destination and authority cannot be chosen.",
 			promptSnippet: "Queue a follow-up that inherits this turn's audience",
 			promptGuidelines: [
 				"Use this only to continue your own active turn after it finishes. The follow-up does not complete or replace the current task.",
-				"Do not set a destination, authority, or admission. Those come from the active turn and cannot be overridden.",
+				"Do not set a destination, authority, priority, or admission. The tool does not accept those overrides.",
 			],
 			parameters: {
 				type: "object",

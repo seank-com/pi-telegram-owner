@@ -203,7 +203,7 @@ export interface WorkItem {
 	model?: string;
 	/** Local instructions only. Explicit thinking level; omitted uses the saved default. */
 	thinking?: string;
-	/** Queued from the active turn. Runs in the automation lane and keeps that turn's audience. */
+	/** Queued from the active turn. Keeps that turn's priority lane and audience. */
 	followUp?: true;
 	/** Images for the model, as paths relative to the group's shared root. */
 	images?: Array<{ path: string; mimeType: "image/jpeg" | "image/png" | "image/webp" }>;
@@ -430,7 +430,6 @@ export class IdleAdmissionRefused extends Error {
 
 /** Pending dispatch order: private owner, then owner group, then sisters, then local automation. */
 export function dispatchRank(job: Job): number {
-	if (job.item?.followUp) return 3;
 	if (!job.item || job.item.channel === "private") return 0;
 	if (job.item.channel === "group" && job.item.authority === "owner") return 1;
 	if (job.item.authority === "peer") return 2;
