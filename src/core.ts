@@ -197,6 +197,8 @@ export interface WorkItem {
 	context?: string[];
 	/** Caller-supplied key; repeating it returns the original item. */
 	idempotencyKey?: string;
+	/** Local instructions only. Omitted means queue-and-wait. */
+	admission?: "queue" | "idle";
 	/** Images for the model, as paths relative to the group's shared root. */
 	images?: Array<{ path: string; mimeType: "image/jpeg" | "image/png" | "image/webp" }>;
 	timestamp: string;
@@ -270,7 +272,8 @@ export type JournalRecord =
 	| { type: "projection_deferred"; jobId: string; direction: "in" | "out"; code: string; timestamp: string }
 	| { type: "activity_started"; jobId: string; messageId: string; destination?: "private" | "group" }
 	| { type: "activity_cleared"; jobId: string; messageId: string; destination?: "private" | "group" }
-	| { type: "interrupted"; jobId: string; reason: string };
+	| { type: "interrupted"; jobId: string; reason: string }
+	| { type: "work_skipped"; jobId: string; reason: "higher-priority"; timestamp: string };
 
 export interface Job {
 	jobId: string;
@@ -288,7 +291,7 @@ export interface Job {
 	boundaries?: Array<{ start: number; end: number }>;
 	/** Present for non-private work; private jobs answer in the private chat. */
 	item?: WorkItem;
-	/** Owner-authority work runs before peer work. */
+	/** Status grouping. Dispatch order is dispatchRank, not this field. */
 	tier?: "owner" | "peer";
 	/** Admission order within the journal. */
 	order?: number;
@@ -402,10 +405,26 @@ function validateWorkItem(record: Extract<JournalRecord, { type: "work_item" }>)
 	const reply = record.reply as Partial<{ kind: string; chatId: number; messageId: number }> | undefined;
 	const validMessageId = reply?.messageId === undefined || (Number.isSafeInteger(reply.messageId) && reply.messageId > 0);
 	const validReply = (reply?.kind === "private" && validMessageId) || reply?.kind === "none" || (reply?.kind === "group" && Number.isSafeInteger(reply.chatId) && (reply.messageId === undefined || (Number.isSafeInteger(reply.messageId) && reply.messageId > 0)) && validQuote((reply as { quote?: unknown }).quote));
+	if (record.admission !== undefined && (record.channel !== "endpoint" || (record.admission !== "queue" && record.admission !== "idle"))) throw new StateCorruptionError("Work item admission is invalid");
 	if (record.schemaVersion !== 1 || !/^[0-9a-f-]{36}$/i.test(record.itemId) || !["group", "endpoint", "private"].includes(record.channel) || !["owner", "peer"].includes(record.authority) || typeof record.sender !== "string" || !record.sender || typeof record.text !== "string" || !record.text || !validReply || (record.context !== undefined && (!Array.isArray(record.context) || record.context.some((line) => typeof line !== "string"))) || (record.idempotencyKey !== undefined && (typeof record.idempotencyKey !== "string" || !record.idempotencyKey)) || (record.images !== undefined && (!Array.isArray(record.images) || record.images.some((image) => !/^_attachments\/[0-9a-f]{64}\.(jpg|png|webp)$/.test(image?.path) || !["image/jpeg", "image/png", "image/webp"].includes(image?.mimeType)))) || !Number.isFinite(new Date(record.timestamp).valueOf())) throw new StateCorruptionError("Work item record is invalid");
 }
 
 export class StateCorruptionError extends Error {}
+
+/** An idle-only local instruction was not queued because work was already active or pending. */
+export class IdleAdmissionRefused extends Error {
+	constructor() {
+		super("Idle-only instruction refused because work is already active or pending");
+	}
+}
+
+/** Pending dispatch order: private owner, then owner group, then sisters, then local automation. */
+export function dispatchRank(job: Job): number {
+	if (!job.item || job.item.channel === "private") return 0;
+	if (job.item.channel === "group" && job.item.authority === "owner") return 1;
+	if (job.item.authority === "peer") return 2;
+	return 3;
+}
 
 export const DEFAULT_INBOUND_QUIET_WINDOW_MS = 4_000;
 const PRIVATE_COLLECTION_MS = 3_000;
@@ -630,6 +649,7 @@ export function recover(records: JournalRecord[], now = Date.now()): Recovery {
 	const batches = new Map<string, Extract<JournalRecord, { type: "inbound_batch" }>>();
 	const items: Job[] = [];
 	const finished = new Set(records.filter(r => r.type === 'turn_finished').map(r => (r as Extract<TaskRecord,{type:'turn_finished'}>).jobId));
+	const skipped = new Set(records.filter((record): record is Extract<JournalRecord, { type: "work_skipped" }> => record.type === "work_skipped").map((record) => record.jobId));
 	let cursor: number | undefined;
 	for (const [order, record] of records.entries()) {
 		if (record.type === "work_item") {
@@ -688,8 +708,7 @@ export function recover(records: JournalRecord[], now = Date.now()): Recovery {
 		throw new StateCorruptionError("Inbound batch has partially terminal legacy members");
 	});
 	const batchJobs: Job[] = recoverableBatches.filter((batch) => batch.state !== "open" || new Date(batch.readyAt).valueOf() <= now).map((batch) => ({ jobId: batch.batchId, batchId: batch.batchId, updateId: updateByJobId.get(batch.memberJobIds[0]!)?.updateId ?? 0, messageId: batch.finalMessageId, text: batchPromptText(batch, batch.memberJobIds.map((id) => updateRecords.get(id))), images: [], memberJobIds: batch.memberJobIds, messageIds: batch.messageIds, segmentSha256: batch.segmentSha256, boundaries: batch.boundaries, tier: "owner" as const, order: updateByJobId.get(batch.memberJobIds[0]!)?.order ?? 0 }));
-	const tierRank = (job: Job) => (job.tier === "peer" ? 1 : 0);
-	const unsent = [...updates.filter((job) => !memberJobIds.has(job.jobId)), ...batchJobs, ...items].filter((job) => !sent.has(job.jobId) && (!finished.has(job.jobId) || ready.has(job.jobId)) && (job.images.length === 0 || job.captureRequired || capturedInboundJobs.has(job.jobId))).sort((a, b) => tierRank(a) - tierRank(b) || (a.order ?? 0) - (b.order ?? 0));
+	const unsent = [...updates.filter((job) => !memberJobIds.has(job.jobId)), ...batchJobs, ...items].filter((job) => !skipped.has(job.jobId) && !sent.has(job.jobId) && (!finished.has(job.jobId) || ready.has(job.jobId)) && (job.images.length === 0 || job.captureRequired || capturedInboundJobs.has(job.jobId))).sort((a, b) => dispatchRank(a) - dispatchRank(b) || (a.order ?? 0) - (b.order ?? 0));
 	const actionable = unsent.filter((job) => !interrupted.has(job.jobId));
 	const retiredTasks=new Set(records.flatMap(r=>(r.type==='task_state'&&r.state==='completed')||r.type==='task_abandoned'?[r.taskId]:[]));
 	const prompts = actionable.filter((job) => !job.command&&!retiredTasks.has(job.item?.taskId??job.jobId));
@@ -888,6 +907,20 @@ export class TelegramOwnerBridge {
 		return recover(this.records, this.now()).queued.length;
 	}
 
+	private hasPendingWork(): boolean {
+		const state = recover(this.records, this.now());
+		return Boolean(this.active) || state.queued.length > 0 || state.uncertain.length > 0 || state.pendingCommands.length > 0 || state.uncertainCommands.length > 0 || this.nextBatchReadyDelayMs !== undefined;
+	}
+
+	private async skipSupersededIdleWork(): Promise<void> {
+		const queued = recover(this.records, this.now()).queued;
+		for (const job of queued) {
+			if (job.item?.admission !== "idle") continue;
+			if (!queued.some((other) => other.jobId !== job.jobId && dispatchRank(other) < dispatchRank(job))) continue;
+			await this.append({ type: "work_skipped", jobId: job.jobId, reason: "higher-priority", timestamp: new Date(this.now()).toISOString() });
+		}
+	}
+
 	/** Pending private-chat replies, which hold back further private dispatch to keep replies in order. */
 	get pendingReplyCount(): number {
 		return recover(this.records, this.now()).repliesToRetry.filter((job) => !job.item || job.item.reply.kind === "private").length;
@@ -911,6 +944,7 @@ export class TelegramOwnerBridge {
 			const { type: _type, schemaVersion: _schemaVersion, ...item } = existing;
 			return { item, duplicate: true };
 		}
+		if (input.admission === "idle" && this.hasPendingWork()) throw new IdleAdmissionRefused();
 		const { itemId: _ignored, ...fields } = input;
 		const record: Extract<JournalRecord, { type: "work_item" }> = { type: "work_item", schemaVersion: 1, ...fields, itemId, timestamp: new Date(this.now()).toISOString() };
 		validateWorkItem(record);
@@ -1300,7 +1334,7 @@ export class TelegramOwnerBridge {
 		const noticed = new Set(this.openActivities().map((activity) => activity.jobId));
 		return recover(this.records, this.now()).queued
 			.map((job, position) => ({ job, position }))
-			.filter(({ job }) => job.jobId !== this.active?.jobId && !noticed.has(job.jobId));
+			.filter(({ job }) => job.item?.admission !== "idle" && job.jobId !== this.active?.jobId && !noticed.has(job.jobId));
 	}
 
 	async interruptUncertain(reason: string, notice?: string): Promise<Job[]> {
@@ -1448,6 +1482,7 @@ export class TelegramOwnerBridge {
 	): Promise<Job | undefined> {
 		if (this.active || this.stopped) return undefined;
 		await this.sealReadyBatches();
+		await this.skipSupersededIdleWork();
 		const job = recover(this.records, this.now()).queued.find((candidate) => canDispatch?.(candidate) ?? true);
 		if (!job) return undefined;
 		const archived = this.capturedMedia(job.jobId, "in").map((record) => record.attachment);

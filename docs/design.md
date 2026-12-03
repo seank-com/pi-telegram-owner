@@ -341,7 +341,7 @@ is named. This is not an exhaustive inventory of every protocol/library bound.
 
 | Restriction | Why (what failure does it prevent) |
 | --- | --- |
-| HTTP request deadline 35,000 ms; long-poll parameter 25 seconds. Location: `src/runtime.ts:TelegramApiClient`. | Abort request waits under the existing transport envelope. Specific numeric necessity/approval is not established; a server poll parameter is not proof the whole request completes in that time. |
+| Pending dispatch order is private owner, then an owner group message, then routed sister messages, then local automation. Local `admission: "idle"` refuses without enqueue when work is already active or pending, and a later higher-priority item terminally skips it before start. No timer and no Telegram notice. Location: `src/core.ts` `dispatchRank`, `admitItem`, `dispatchNext`. Approval: Sean approved this first slice in the group request carried as message 2048. The owner-group slot between private and sister was not named there; it is kept so owner authority is not demoted, and it is flagged for review. Status counters remain `owner` and `peer`. | Prevents local automation from running ahead of private owner messages or routed sister messages, and prevents an idle-only instruction from starting after higher-priority work has arrived. |
 | Reconnect backoff: base `min(30000,1000*2**min(failures,5))`, multiplier 0.75-1.25, capped 30,000 ms. Location: `src/runtime.ts:reconnectDelay`. | Current retry scheduling after poll failure. Approval for this policy/formula is not established by its age or tests. |
 | Archive mutation requires the existing exclusive file lock in `TelegramMarkdownProjector` / `PollerLock`; cooperating live projection and media synchronization on one instance queue behind the same mutation chain. No retry timer or new deadline. | Prevents competing manifest/media-event writes and preserves canonical predecessor integrity. Same-instance ordering retains the existing exclusive-write contract without a new admission cap; queued calls check cancellation before starting. The original specific lock-policy approval reference is not established. |
 | Active-step elapsed display: first suffix at 30,000 ms, updated every 30,000 ms. Locations: `TelegramStepClock` / activity worker in `src/runtime.ts` and command phases in `src/index.ts`; fixed by component maintainers. Approved by Sean on 2026-11-16 for visibility of time on an unchanged displayed step. | Shows `[HH:MM:SS]` without a deadline, whole-turn timer, automatic cancellation or new retry policy. Successful substantive status changes reset the clock; timer edits and duplicate statuses do not. Stops with the activity/phase lifecycle. |
@@ -417,8 +417,13 @@ Authority follows the authenticated sender, never message text:
   envelope includes that owner message from the shared journal so the receiving
   agent can read the original request instead of relying on the paraphrase.
 
-The queue has two tiers. Owner-authority items run before peer items; items
-are first in, first out within a tier. An active turn is never interrupted.
+Pending dispatch has three named orders, first in, first out within each.
+Private owner messages run first. Routed sister messages run second. Local
+automation runs third, including a future self-queue; this slice does not add
+one. An owner message in the group is not named by that split. It stays after
+private owner messages and before sister messages so owner authority is not
+demoted. `GET /status` still reports two counters, `owner` and `peer`; those
+are not the three dispatch orders. An active turn is never interrupted.
 Context-only group messages are not queued. Waiting tasks do not occupy the
 execution slot or prevent other queued work from running. A resumed task keeps
 its original authority and destination; the peer supplying a dependency result
@@ -958,10 +963,16 @@ the private chat while delivery keeps retrying.
   - `{"kind": "group-message", "messageId": N}` from another agent: a wake-up
     for a journaled group message, verified and routed as described above.
   - `{"kind": "instruction", "text": "...", "reply": "private" | "group" | "none",
-    "source": "label", "id": "optional idempotency key"}` from local
-    automation: an owner-authority instruction. The final reply goes to the
-    private chat, the group, or nowhere. Repeating an `id` returns the original
-    item instead of queuing a duplicate.
+    "source": "label", "id": "optional idempotency key", "admission": "queue" | "idle"}`
+    from local automation: an owner-authority instruction in the third dispatch
+    order. The final reply goes to the private chat, the group, or nowhere.
+    Omitted `admission` means queue-and-wait. `idle` refuses without a journal
+    record or Telegram notice when a turn is active, work is already queued,
+    a command is pending, or a private batch is still open. If higher-priority
+    work arrives after that admission and before it starts, the instruction is
+    terminally skipped with a `work_skipped` record. There is no timer and no
+    Telegram notice. Repeating an `id` returns the original item instead of
+    queuing a duplicate.
 - `POST /coordinate` carries coordination between agents:
   - `{"kind": "claimed", "messageId": N, "agent": "username"}`: the receiver
     confirms the claim in the shared journal before acting on it.

@@ -183,6 +183,7 @@ test("terminal delivery retry survives restart without repeating execution", asy
 
 test("completion retires a previously queued continuation and recovers its child evidence as information", async () => {
 	const { bridge, journal } = await fixture();
+	await start(bridge);
 	const { item } = await bridge.admitItem({
 		channel: "group",
 		authority: "peer",
@@ -191,8 +192,7 @@ test("completion retires a previously queued continuation and recovers its child
 		reply: { kind: "group", chatId: group },
 		obligation: { requestId: "root", chainId: "root", requesterBotId: 201, recipientBotId: 202 },
 	});
-	// Finish the independent owner item before the peer request.
-	await start(bridge);
+	// The running local item is not interrupted by the later sister request.
 	bridge.captureAgentEnd("owner done");
 	await bridge.settle(async () => "502");
 	await start(bridge);

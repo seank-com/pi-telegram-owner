@@ -202,6 +202,22 @@ test("an instruction for nobody runs silently, and group requests are refused wi
 	await host.emit("session_shutdown", { type: "session_shutdown", reason: "exit" });
 });
 
+test("an idle-only instruction is refused without a queue receipt when work is pending", async () => {
+	const host = extensionHarness();
+	try {
+		await host.emit("session_start", { type: "session_start", reason: "startup" });
+		host.setIdle(false);
+		assert.equal((await post(host.port(), "/queue", { kind: "instruction", reply: "private", text: "Already waiting." })).status, 202);
+		const noticed = host.calls.length;
+		const refused = await post(host.port(), "/queue", { kind: "instruction", reply: "private", admission: "idle", text: "Do not queue this." });
+		assert.equal(refused.status, 409);
+		assert.equal(host.journal.records.filter((record) => record.type === "work_item").length, 1);
+		assert.equal(host.calls.length, noticed);
+	} finally {
+		await host.emit("session_shutdown", { type: "session_shutdown", reason: "exit" });
+	}
+});
+
 test("an instruction queued while busy gets an unanchored queued notice in the private chat", async () => {
 	const host = extensionHarness();
 	await host.emit("session_start", { type: "session_start", reason: "startup" });

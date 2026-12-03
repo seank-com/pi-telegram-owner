@@ -26,6 +26,7 @@ import {
 	replyContextLine,
 	type ArchivedTelegramAttachment,
 	type ResolvedArchivedImage,
+	IdleAdmissionRefused,
 	TelegramOwnerBridge,
 	type TelegramImageRef,
 	type TelegramUpdate,
@@ -419,6 +420,7 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		const postQueuedNotices = async (): Promise<void> => {
 			if (!bridge || connection.phase === "stopping") return;
 			for (const [position, job] of bridge.queuedJobs.entries()) {
+				if (job.item?.admission === "idle") continue;
 				if (job.jobId !== bridge.activeJob?.jobId) feedbackMessages.get(job.jobId)?.update(queuedNoticeText(agentLabel, position));
 			}
 			for (const { job, position } of bridge.jobsAwaitingQueuedNotice()) {
@@ -883,9 +885,14 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 				if (!group && (request.kind === "group-message" || request.reply === "group")) return { status: 409, body: { error: "The group chat is not configured" } };
 				if (request.kind === "group-message") return group!.acceptWakeUp(request.messageId);
 				const reply = request.reply === "group" ? { kind: "group" as const, chatId: group!.config.chatId } : { kind: request.reply };
-				const admitted = await serialized(async () => (generation === ownGeneration && bridge ? admitAndDispatch({ channel: "endpoint", authority: "owner", sender: request.source, text: request.text, reply, ...(request.id ? { idempotencyKey: request.id } : {}) }) : undefined));
-				if (!admitted) return { status: 503, body: { error: "The agent's Telegram transport is not running" } };
-				return { status: 202, body: { itemId: admitted.item.itemId, duplicate: admitted.duplicate } };
+				try {
+					const admitted = await serialized(async () => (generation === ownGeneration && bridge ? admitAndDispatch({ channel: "endpoint", authority: "owner", sender: request.source, text: request.text, reply, ...(request.admission ? { admission: request.admission } : {}), ...(request.id ? { idempotencyKey: request.id } : {}) }) : undefined));
+					if (!admitted) return { status: 503, body: { error: "The agent's Telegram transport is not running" } };
+					return { status: 202, body: { itemId: admitted.item.itemId, duplicate: admitted.duplicate } };
+				} catch (error) {
+					if (error instanceof IdleAdmissionRefused) return { status: 409, body: { error: error.message } };
+					throw error;
+				}
 			},
 			coordinate: async (body) => (groupRuntime ? groupRuntime.acceptCoordination(body) : { status: 409, body: { error: "The group chat is not configured" } }),
 			status: async () => ({

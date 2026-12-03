@@ -709,10 +709,11 @@ test("a group image that cannot be read is left out without blocking private wor
 	agent.setIdle(true);
 	await agent.emit("agent_settled", { type: "agent_settled" });
 	await waitFor(() => agent.prompts.length === 1);
-	assert.deepEqual(agent.promptImages[0], [], "the unreadable image is left out");
-	await agent.runTurn("Answered without the image.");
+	assert.match(agent.prompts[0]!, /private question$/, "private owner work is not held behind the group item");
+	await agent.runTurn("Answered the private question.");
 	await waitFor(() => agent.prompts.length === 2);
-	assert.match(agent.prompts[1]!, /private question$/);
+	assert.match(agent.prompts[1]!, /@example_agent_a_bot see/);
+	assert.deepEqual(agent.promptImages[1], [], "the unreadable image is left out");
 });
 
 test("service messages such as pins are not conversation and start no work", async (t) => {
