@@ -99,6 +99,7 @@ function extensionHarness() {
 	let thinking = "off";
 	let failSend = false;
 	let catalog = true;
+	let catalogError = false;
 	const scopedModels: Array<{ model: { provider: string; id: string } }> = [];
 	const typingSignals: AbortSignal[] = [];
 	let onBatch: ((updates: TelegramUpdate[]) => Promise<number | undefined>) | undefined;
@@ -125,10 +126,13 @@ function extensionHarness() {
 		scopedModels,
 		modelRegistry: {
 			find: (provider: string, id: string) => id === "missing" ? undefined : { provider, id },
-			getAvailable: () => catalog ? [
-				{ provider: "openai-codex", id: "reason", reasoning: true, thinkingLevelMap: { max: "on" } },
-				{ provider: "ollama", id: "text", reasoning: false, baseUrl: "http://secret.invalid", apiKey: "secret" },
-			] : undefined,
+			getAvailable: () => {
+				if (catalogError) throw new Error("sensitive provider detail");
+				return catalog ? [
+					{ provider: "openai-codex", id: "reason", reasoning: true, thinkingLevelMap: { max: "on" } },
+					{ provider: "ollama", id: "text", reasoning: false, baseUrl: "http://secret.invalid", apiKey: "secret" },
+				] : undefined;
+			},
 		},
 		get model() { return model; },
 		sessionManager: { getSessionId: () => "endpoint", getBranch: () => [] },
@@ -149,6 +153,7 @@ function extensionHarness() {
 		batch: (updates: TelegramUpdate[]) => onBatch!(updates),
 		scopedModels,
 		hideCatalog() { catalog = false; },
+		failCatalog() { catalogError = true; },
 		typingSignals,
 	};
 }
@@ -367,6 +372,10 @@ test("GET /models lists selectable pairs and no credentials", async () => {
 		assert.deepEqual(scoped.models.map((item: { id: string }) => item.id), ["ollama/text"]);
 		host.hideCatalog();
 		assert.equal((await fetch(`http://127.0.0.1:${host.port()}/models`)).status, 503);
+		host.failCatalog();
+		const unavailable = await fetch(`http://127.0.0.1:${host.port()}/models`);
+		assert.equal(unavailable.status, 503);
+		assert.deepEqual(await unavailable.json(), { error: "Model catalog is unavailable" });
 		assert.equal((await post(host.port(), "/models", {})).status, 405);
 	} finally {
 		await host.emit("session_shutdown", { type: "session_shutdown", reason: "exit" });

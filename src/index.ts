@@ -925,9 +925,11 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 			coordinate: async (body) => (groupRuntime ? groupRuntime.acceptCoordination(body) : { status: 409, body: { error: "The group chat is not configured" } }),
 			models: async () => {
 				if (generation !== ownGeneration || switching || hostTransition || !currentContext) return { status: 503, body: { error: "Model catalog is unavailable" } };
-				const models = selectableCatalog(currentContext);
-				if (!models) return { status: 503, body: { error: "Model catalog is unavailable" } };
-				return { status: 200, body: { models } };
+				try {
+					const models = selectableCatalog(currentContext);
+					if (models) return { status: 200, body: { models } };
+				} catch { /* Do not expose provider errors in the catalog response. */ }
+				return { status: 503, body: { error: "Model catalog is unavailable" } };
 			},
 			status: async () => {
 				const saved = await readSavedSelection(currentContext?.cwd ?? "", CONFIG_DIR_NAME).catch(() => null);
