@@ -27,7 +27,6 @@ import {
 	type ArchivedTelegramAttachment,
 	type ResolvedArchivedImage,
 	IdleAdmissionRefused,
-	SavedSelectionRefused,
 	TelegramOwnerBridge,
 	type TelegramImageRef,
 	type TelegramUpdate,
@@ -482,8 +481,12 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 				async (job) => {
 					if (job.item?.channel !== "endpoint") return "send";
 					const saved = await readSavedSelection(ctx.cwd, CONFIG_DIR_NAME).catch(() => null);
-					const applied = await applySavedSelection(saved, job.item.requireSavedProvider, selectionControl(ctx));
-					if (!applied.ok) return "skip";
+					const explicit = job.item.model?.split("/");
+					const provider = explicit?.[0] || saved?.provider;
+					const model = explicit?.slice(1).join("/") || saved?.model;
+					const thinking = job.item.thinking ?? saved?.thinking;
+					const applied = provider && model && thinking ? await applySavedSelection({ provider, model, thinking }, selectionControl(ctx)) : { ok: false as const };
+					if (!applied.ok) return "fail";
 					restoreSelection = applied.restore;
 					return "send";
 				},
@@ -909,13 +912,11 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 				if (request.kind === "group-message") return group!.acceptWakeUp(request.messageId);
 				const reply = request.reply === "group" ? { kind: "group" as const, chatId: group!.config.chatId } : { kind: request.reply };
 				try {
-					const saved = await readSavedSelection(currentContext?.cwd ?? "", CONFIG_DIR_NAME).catch(() => null);
-					const admitted = await serialized(async () => (generation === ownGeneration && bridge ? admitAndDispatch({ channel: "endpoint", authority: "owner", sender: request.source, text: request.text, reply, ...(request.admission ? { admission: request.admission } : {}), ...(request.requireSavedProvider ? { requireSavedProvider: request.requireSavedProvider, savedSelectionEligible: saved?.provider === request.requireSavedProvider, savedSelectionReason: saved ? "provider" as const : "missing" as const } : {}), ...(request.id ? { idempotencyKey: request.id } : {}) }) : undefined));
+					const admitted = await serialized(async () => (generation === ownGeneration && bridge ? admitAndDispatch({ channel: "endpoint", authority: "owner", sender: request.source, text: request.text, reply, ...(request.admission ? { admission: request.admission } : {}), ...(request.model ? { model: request.model } : {}), ...(request.thinking ? { thinking: request.thinking } : {}), ...(request.id ? { idempotencyKey: request.id } : {}) }) : undefined));
 					if (!admitted) return { status: 503, body: { error: "The agent's Telegram transport is not running" } };
 					return { status: 202, body: { itemId: admitted.item.itemId, duplicate: admitted.duplicate } };
 				} catch (error) {
-					if (error instanceof IdleAdmissionRefused) return { status: 409, body: { error: error.message } };
-					if (error instanceof SavedSelectionRefused) return { status: 409, body: { error: error.message, reason: error.reason } };
+					if (error instanceof IdleAdmissionRefused) return { status: 409, body: { error: error.message, reason: "idle" } };
 					throw error;
 				}
 			},

@@ -199,8 +199,10 @@ export interface WorkItem {
 	idempotencyKey?: string;
 	/** Local instructions only. Omitted means queue-and-wait. */
 	admission?: "queue" | "idle";
-	/** Local instructions only. The saved provider that must still match at dispatch. */
-	requireSavedProvider?: string;
+	/** Local instructions only. Explicit provider/model; omitted uses the saved default. */
+	model?: string;
+	/** Local instructions only. Explicit thinking level; omitted uses the saved default. */
+	thinking?: string;
 	/** Images for the model, as paths relative to the group's shared root. */
 	images?: Array<{ path: string; mimeType: "image/jpeg" | "image/png" | "image/webp" }>;
 	timestamp: string;
@@ -408,20 +410,12 @@ function validateWorkItem(record: Extract<JournalRecord, { type: "work_item" }>)
 	const validMessageId = reply?.messageId === undefined || (Number.isSafeInteger(reply.messageId) && reply.messageId > 0);
 	const validReply = (reply?.kind === "private" && validMessageId) || reply?.kind === "none" || (reply?.kind === "group" && Number.isSafeInteger(reply.chatId) && (reply.messageId === undefined || (Number.isSafeInteger(reply.messageId) && reply.messageId > 0)) && validQuote((reply as { quote?: unknown }).quote));
 	if (record.admission !== undefined && (record.channel !== "endpoint" || (record.admission !== "queue" && record.admission !== "idle"))) throw new StateCorruptionError("Work item admission is invalid");
-	if (record.requireSavedProvider !== undefined && (record.channel !== "endpoint" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(record.requireSavedProvider))) throw new StateCorruptionError("Work item saved-provider constraint is invalid");
+	if (record.model !== undefined && (record.channel !== "endpoint" || !/^[^/\s]+\/[^\s]+$/.test(record.model))) throw new StateCorruptionError("Work item model is invalid");
+	if (record.thinking !== undefined && (record.channel !== "endpoint" || !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(record.thinking))) throw new StateCorruptionError("Work item thinking is invalid");
 	if (record.schemaVersion !== 1 || !/^[0-9a-f-]{36}$/i.test(record.itemId) || !["group", "endpoint", "private"].includes(record.channel) || !["owner", "peer"].includes(record.authority) || typeof record.sender !== "string" || !record.sender || typeof record.text !== "string" || !record.text || !validReply || (record.context !== undefined && (!Array.isArray(record.context) || record.context.some((line) => typeof line !== "string"))) || (record.idempotencyKey !== undefined && (typeof record.idempotencyKey !== "string" || !record.idempotencyKey)) || (record.images !== undefined && (!Array.isArray(record.images) || record.images.some((image) => !/^_attachments\/[0-9a-f]{64}\.(jpg|png|webp)$/.test(image?.path) || !["image/jpeg", "image/png", "image/webp"].includes(image?.mimeType)))) || !Number.isFinite(new Date(record.timestamp).valueOf())) throw new StateCorruptionError("Work item record is invalid");
 }
 
 export class StateCorruptionError extends Error {}
-
-/** A constrained local instruction was not queued because the saved selection did not qualify. */
-export class SavedSelectionRefused extends Error {
-	reason: "missing" | "provider";
-	constructor(reason: "missing" | "provider" = "missing") {
-		super(reason === "provider" ? "Saved provider does not satisfy requireSavedProvider" : "Saved selection is missing");
-		this.reason = reason;
-	}
-}
 
 /** An idle-only local instruction was not queued because work was already active or pending. */
 export class IdleAdmissionRefused extends Error {
@@ -666,7 +660,7 @@ export function recover(records: JournalRecord[], now = Date.now()): Recovery {
 	for (const [order, record] of records.entries()) {
 		if (record.type === "work_item") {
 			validateWorkItem(record);
-			const { type: _type, schemaVersion: _schemaVersion, ...item } = record;
+			const { type: _type, schemaVersion: _schemaVersion, requireSavedProvider: _legacyConstraint, ...item } = record as typeof record & { requireSavedProvider?: unknown };
 			// A quoted reply is sent unanchored because Telegram rejects replies to other bots.
 			const anchor = item.reply.kind === "none" || (item.reply.kind === "group" && item.reply.quote) ? 0 : item.reply.messageId ?? 0;
 			items.push({ jobId: item.itemId, updateId: 0, messageId: anchor, text: renderWorkItemPrompt(item), images: [], item, tier: item.authority, order });
@@ -858,6 +852,11 @@ export class TelegramOwnerBridge {
 		const plan=this.records.findLast(r=>r.type==='group_send_planned'&&r.work?.kind==='reply'&&r.work.requestId===obligation.requestId&&r.work.recipientBotId===obligation.recipientBotId&&this.records.some(a=>a.type==='group_send_accepted'&&a.sendId===r.sendId));
 		return plan?.type==='group_send_planned'&&plan.work?.kind==='reply'?plan.work:undefined;
 	}
+	async failBeforeStart(job: Job, text: string): Promise<void> {
+		await this.prepareOutput(job, "terminal", "failed");
+		await this.append({ type: "reply_ready", jobId: job.jobId, text, timestamp: new Date(this.now()).toISOString() });
+	}
+
 	private async retireSuppliedReply(job:Job):Promise<boolean>{
 		const reply=this.acceptedTerminalReply(job);
 		if(!reply)return false;
@@ -950,7 +949,7 @@ export class TelegramOwnerBridge {
 	}
 
 	/** Durably admits a non-private work item. Repeating an item ID returns the original item. */
-	async admitItem(input: Omit<WorkItem, "itemId" | "timestamp"> & { itemId?: string; savedSelectionEligible?: boolean; savedSelectionReason?: "missing" | "provider" }): Promise<{ item: WorkItem; duplicate: boolean }> {
+	async admitItem(input: Omit<WorkItem, "itemId" | "timestamp"> & { itemId?: string }): Promise<{ item: WorkItem; duplicate: boolean }> {
 		const itemId = input.itemId ?? (input.idempotencyKey ? workItemIdForKey(input.channel, input.idempotencyKey) : randomUUID());
 		const existing = this.records.find((record): record is Extract<JournalRecord, { type: "work_item" }> => record.type === "work_item" && record.itemId === itemId);
 		if (existing) {
@@ -958,8 +957,7 @@ export class TelegramOwnerBridge {
 			return { item, duplicate: true };
 		}
 		if (input.admission === "idle" && this.hasPendingWork()) throw new IdleAdmissionRefused();
-		if (input.requireSavedProvider && input.savedSelectionEligible === false) throw new SavedSelectionRefused(input.savedSelectionReason ?? "missing");
-		const { itemId: _ignored, savedSelectionEligible: _eligible, savedSelectionReason: _reason, ...fields } = input;
+		const { itemId: _ignored, ...fields } = input;
 		const record: Extract<JournalRecord, { type: "work_item" }> = { type: "work_item", schemaVersion: 1, ...fields, itemId, timestamp: new Date(this.now()).toISOString() };
 		validateWorkItem(record);
 		await this.append(record);
@@ -1493,7 +1491,7 @@ export class TelegramOwnerBridge {
 		resolveItemImages?: (item: WorkItem) => Promise<ResolvedImage[]>,
 		/** Jobs whose destination is unavailable, such as a paused group, stay queued. */
 		canDispatch?: (job: Job) => boolean,
-		beforePrompt?: (job: Job) => Promise<"send" | "skip">,
+		beforePrompt?: (job: Job) => Promise<"send" | "fail">,
 	): Promise<Job | undefined> {
 		if (this.active || this.stopped) return undefined;
 		await this.sealReadyBatches();
@@ -1501,8 +1499,8 @@ export class TelegramOwnerBridge {
 		const collectingPrivate = this.nextBatchReadyDelayMs !== undefined;
 		let job = recover(this.records, this.now()).queued.find((candidate) =>
 			(!collectingPrivate || dispatchRank(candidate) === 0) && (canDispatch?.(candidate) ?? true));
-		while (job && beforePrompt && await beforePrompt(job) === "skip") {
-			await this.append({ type: "work_skipped", jobId: job.jobId, reason: "saved-selection", timestamp: new Date(this.now()).toISOString() });
+		while (job && beforePrompt && await beforePrompt(job) === "fail") {
+			await this.failBeforeStart(job, "The instruction was not run. The model or thinking level could not be applied, and the current chat model was not substituted.");
 			job = recover(this.records, this.now()).queued.find((candidate) =>
 				(!collectingPrivate || dispatchRank(candidate) === 0) && (canDispatch?.(candidate) ?? true));
 		}

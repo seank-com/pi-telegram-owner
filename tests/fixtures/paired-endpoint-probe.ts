@@ -15,6 +15,7 @@ const events: unknown[] = [];
 const writeLog = () => writeFileSync(log, JSON.stringify(events));
 let model: { provider: string; id: string } | undefined = { provider: "openai-codex", id: "chat" };
 let thinking = "off";
+let busy = false;
 const prompts: string[] = [];
 type Handler = (event: object, ctx: ExtensionContext) => unknown;
 const handlers = new Map<string, Handler[]>();
@@ -41,8 +42,8 @@ createTelegramOwnerExtension({ dependencies: {
 	async editActivity() {}, async deleteActivity() {},
 } })(pi);
 const ctx = {
-	cwd: root, isIdle: () => true,
-	modelRegistry: { find: (provider: string, id: string) => ({ provider, id }) },
+	cwd: root, isIdle: () => !busy,
+	modelRegistry: { find: (provider: string, id: string) => id === "missing" ? undefined : { provider, id } },
 	get model() { return model; },
 	sessionManager: { getSessionId: () => "paired", getBranch: () => [] },
 	ui: { setStatus(_key: string, value?: string) { status = value ?? ""; }, notify() {} },
@@ -52,6 +53,7 @@ const emit = async (name: string, event: object) => { for (const handler of hand
 await emit("session_start", { type: "session_start", reason: "startup" });
 const port = Number(/endpoint=127\.0\.0\.1:(\d+)/.exec(status)?.[1]);
 const control = createServer((request, response) => {
+	if (request.url === "/busy") { busy = true; response.end("busy"); return; }
 	if (request.url === "/flip") {
 		writeFileSync(settings, JSON.stringify({ defaultProvider: "openai-codex", defaultModel: "gpt", defaultThinkingLevel: "off" }));
 		response.end("flipped");

@@ -14,13 +14,12 @@ export interface SelectionControl {
 	setThinkingLevel(level: string): void;
 }
 
-/** Apply the saved selection that will run. Never writes project defaults. */
+/** Apply an explicit or saved selection. Never writes project defaults and never substitutes the chat model. */
 export async function applySavedSelection(
 	saved: SavedSelection | null,
-	requireSavedProvider: string | undefined,
 	control: SelectionControl,
 ): Promise<{ ok: true; restore: () => Promise<void> } | { ok: false }> {
-	if (!saved || (requireSavedProvider && saved.provider !== requireSavedProvider)) return { ok: false };
+	if (!saved) return { ok: false };
 	const model = control.find(saved.provider, saved.model);
 	if (!model) return { ok: false };
 	const prior = control.current();

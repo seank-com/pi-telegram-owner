@@ -3,6 +3,7 @@ import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { recover, type JournalRecord } from "../src/core.ts";
 import { readSavedSelection } from "../src/preferences.ts";
 import { applySavedSelection, type ChatSelection } from "../src/selection.ts";
 
@@ -37,6 +38,17 @@ function control(current: ChatSelection, catalog: ChatSelection[], fail = false)
 	};
 }
 
+test("an old saved-provider constraint is ignored and is not a public field", () => {
+	const record = {
+		type: "work_item", schemaVersion: 1, itemId: "11111111-1111-1111-1111-111111111111",
+		channel: "endpoint", authority: "owner", sender: "old", text: "legacy", reply: { kind: "none" },
+		timestamp: "2026-12-03T00:00:00.000Z", requireSavedProvider: "ollama",
+	} as JournalRecord;
+	const recovered = recover([record]);
+	assert.equal(recovered.queued.length, 1);
+	assert.equal("requireSavedProvider" in (recovered.queued[0]?.item ?? {}), false);
+});
+
 test("saved selection is distinct from the current chat model", async () => {
 	const root = await settings({ defaultProvider: "ollama", defaultModel: "gemma", defaultThinkingLevel: "low", modelThinkingLevels: { "ollama/gemma": "high" } });
 	assert.deepEqual(await readSavedSelection(root, ".pi"), { provider: "ollama", model: "gemma", thinking: "high" });
@@ -47,7 +59,7 @@ test("local dispatch applies the saved pair and restores the chat selection", as
 	const frontier = { provider: "openai-codex", id: "gpt", thinking: "off" };
 	const ollama = { provider: "ollama", id: "gemma", thinking: "high" };
 	const first = control(frontier, [frontier, ollama]);
-	const applied = await applySavedSelection({ provider: "ollama", model: "gemma", thinking: "high" }, "ollama", first.api);
+	const applied = await applySavedSelection({ provider: "ollama", model: "gemma", thinking: "high" }, first.api);
 	assert.equal(applied.ok, true);
 	assert.deepEqual(first.calls, ["model:ollama/gemma", "thinking:high"]);
 	if (applied.ok) await applied.restore();
@@ -55,7 +67,7 @@ test("local dispatch applies the saved pair and restores the chat selection", as
 	assert.equal(first.api.thinking(), "off");
 
 	const second = control(ollama, [frontier, ollama]);
-	const opposite = await applySavedSelection({ provider: "openai-codex", model: "gpt", thinking: "medium" }, undefined, second.api);
+	const opposite = await applySavedSelection({ provider: "openai-codex", model: "gpt", thinking: "medium" }, second.api);
 	assert.equal(opposite.ok, true);
 	if (opposite.ok) await opposite.restore();
 	assert.equal(second.api.current()?.provider, "ollama");
@@ -66,7 +78,7 @@ test("a cancelled apply restores only after the host accepts the model", async (
 	const saved = { provider: "ollama", id: "gemma" };
 	const before = control(chat, [chat, saved]);
 	const thrown = { ...before.api, setModel: async () => { throw new Error("cancelled"); } };
-	assert.equal((await applySavedSelection({ provider: "ollama", model: "gemma", thinking: "low" }, undefined, thrown)).ok, false);
+	assert.equal((await applySavedSelection({ provider: "ollama", model: "gemma", thinking: "low" }, thrown)).ok, false);
 	assert.equal(before.api.current()?.provider, "openai-codex");
 	const after = control(chat, [chat, saved]);
 	let threw = false;
@@ -77,7 +89,7 @@ test("a cancelled apply restores only after the host accepts the model", async (
 			after.api.setThinkingLevel(level);
 		},
 	};
-	assert.equal((await applySavedSelection({ provider: "ollama", model: "gemma", thinking: "low" }, undefined, accepted)).ok, false);
+	assert.equal((await applySavedSelection({ provider: "ollama", model: "gemma", thinking: "low" }, accepted)).ok, false);
 	assert.equal(after.api.current()?.provider, "openai-codex");
 	assert.equal(after.api.thinking(), "off");
 });
@@ -97,7 +109,7 @@ test("a host error after changing the model restores chat before refusing the pr
 			return true;
 		},
 	};
-	assert.equal((await applySavedSelection({ provider: "ollama", model: "gemma", thinking: "low" }, "ollama", partial)).ok, false);
+	assert.equal((await applySavedSelection({ provider: "ollama", model: "gemma", thinking: "low" }, partial)).ok, false);
 	assert.equal(host.api.current(), chat);
 	assert.equal(host.api.thinking(), "off");
 });
@@ -105,10 +117,10 @@ test("a host error after changing the model restores chat before refusing the pr
 test("selection failure does not substitute the chat model", async () => {
 	const chat = { provider: "openai-codex", id: "gpt", thinking: "off" };
 	const missing = control(chat, [chat]);
-	assert.deepEqual(await applySavedSelection(null, "ollama", missing.api), { ok: false });
+	assert.deepEqual(await applySavedSelection(null, missing.api), { ok: false });
 	assert.deepEqual(missing.calls, []);
 	const refused = control(chat, [chat, { provider: "ollama", id: "gemma" }]);
-	assert.equal((await applySavedSelection({ provider: "ollama", model: "gemma", thinking: "low" }, "ollama", { ...refused.api, setModel: async () => false })).ok, false);
+	assert.equal((await applySavedSelection({ provider: "ollama", model: "gemma", thinking: "low" }, { ...refused.api, setModel: async () => false })).ok, false);
 	assert.equal(refused.api.current()?.provider, "openai-codex");
 	const original = await readFile(join(await settings({ defaultProvider: "ollama", defaultModel: "gemma", defaultThinkingLevel: "low" }), ".pi", "settings.json"), "utf8");
 	assert.match(original, /ollama/);

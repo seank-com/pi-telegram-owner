@@ -92,6 +92,7 @@ function extensionHarness() {
 	const journal = new MemoryJournal();
 	const calls: string[] = [];
 	const prompts: string[] = [];
+	const seen: Array<{ provider?: string; id?: string; thinking: string }> = [];
 	let status = "";
 	let idle = true;
 	let model: { provider: string; id: string } | undefined;
@@ -103,7 +104,7 @@ function extensionHarness() {
 	const pi = {
 		on(name: string, handler: Handler) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
 		registerCommand() {}, registerTool() {},
-		sendUserMessage(text: string) { if (failSend) throw new Error("dispatch failed"); prompts.push(text); },
+		sendUserMessage(text: string) { if (failSend) throw new Error("dispatch failed"); seen.push({ provider: model?.provider, id: model?.id, thinking }); prompts.push(text); },
 		getThinkingLevel: () => thinking,
 		setThinkingLevel(level: string) { thinking = level; },
 		async setModel(next: { provider: string; id: string }) { model = next; return true; },
@@ -117,7 +118,7 @@ function extensionHarness() {
 	} })(pi);
 	const ctx = {
 		cwd: root, isIdle: () => idle,
-		modelRegistry: { find: (provider: string, id: string) => ({ provider, id }) },
+		modelRegistry: { find: (provider: string, id: string) => id === "missing" ? undefined : { provider, id } },
 		get model() { return model; },
 		sessionManager: { getSessionId: () => "endpoint", getBranch: () => [] },
 		ui: { setStatus: (_key: string, value?: string) => { status = value ?? ""; }, notify() {} },
@@ -126,7 +127,7 @@ function extensionHarness() {
 		for (const handler of handlers.get(name) ?? []) await handler(event, ctx);
 	};
 	return {
-		root, journal, calls, prompts, emit,
+		root, journal, calls, prompts, seen, emit,
 		port: () => Number(/endpoint=127\.0\.0\.1:(\d+)/.exec(status)?.[1]),
 		status: () => status,
 		setIdle(value: boolean) { idle = value; },
@@ -226,42 +227,39 @@ test("status keeps the current model separate from the saved default", async () 
 	await host.emit("session_shutdown", { type: "session_shutdown", reason: "exit" });
 });
 
-test("a saved-provider constraint refuses enqueue when the default is missing and skips a later change", async () => {
+test("an explicit instruction selection is applied and an invalid one is not substituted", async () => {
 	const host = extensionHarness();
 	try {
 		await host.emit("session_start", { type: "session_start", reason: "startup" });
-		await writeFile(join(host.root, ".pi", "settings.json"), JSON.stringify({ defaultProvider: "openai-codex", defaultModel: "gpt", defaultThinkingLevel: "off" }));
-		const refused = await post(host.port(), "/queue", { kind: "instruction", reply: "none", text: "Do not queue.", requireSavedProvider: "ollama" });
-		assert.equal(refused.status, 409);
-		assert.equal(refused.body.reason, "provider");
-		assert.equal(host.journal.records.some((record) => record.type === "work_item"), false);
-		await writeFile(join(host.root, ".pi", "settings.json"), JSON.stringify({ defaultProvider: "ollama", defaultModel: "test", defaultThinkingLevel: "low" }));
-		host.setIdle(false);
-		assert.equal((await post(host.port(), "/queue", { kind: "instruction", reply: "none", text: "Wait.", requireSavedProvider: "ollama" })).status, 202);
-		await writeFile(join(host.root, ".pi", "settings.json"), JSON.stringify({ defaultProvider: "openai-codex", defaultModel: "gpt", defaultThinkingLevel: "off" }));
-		host.setIdle(true);
+		host.setModel({ provider: "openai-codex", id: "chat" });
+		assert.equal((await post(host.port(), "/queue", { kind: "instruction", reply: "none", text: "explicit", model: "openai-codex/gpt", thinking: "medium" })).status, 202);
+		assert.equal(host.seen[0]?.id, "gpt");
+		assert.equal(host.seen[0]?.thinking, "medium");
+		const prompt = host.prompts[0]!;
+		await host.emit("input", { type: "input", source: "extension", text: prompt });
+		await host.emit("before_agent_start", { type: "before_agent_start", prompt });
+		await host.emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", content: "ok" }] });
 		await host.emit("agent_settled", { type: "agent_settled" });
-		assert.equal(host.prompts.length, 0);
-		assert.equal(host.journal.records.some((record) => record.type === "work_skipped" && record.reason === "saved-selection"), true);
+		assert.equal((await post(host.port(), "/queue", { kind: "instruction", reply: "private", model: "nope" })).status, 400);
+		assert.equal((await post(host.port(), "/queue", { kind: "instruction", reply: "none", text: "missing", model: "missing/missing" })).status, 202);
+		assert.equal(host.prompts.length, 1);
+		assert.equal(host.journal.records.some((record) => record.type === "reply_ready" && record.text.includes("not substituted")), true);
+		assert.equal(host.model()?.id, "chat");
 	} finally {
 		await host.emit("session_shutdown", { type: "session_shutdown", reason: "exit" });
 	}
 });
 
-test("a saved-selection skip drains the next eligible item without another wake", async () => {
+test("idle admission refuses without a queue record", async () => {
 	const host = extensionHarness();
 	try {
 		await host.emit("session_start", { type: "session_start", reason: "startup" });
 		host.setIdle(false);
-		host.setModel({ provider: "openai-codex", id: "chat" });
-		assert.equal((await post(host.port(), "/queue", { kind: "instruction", reply: "none", text: "constrained", requireSavedProvider: "ollama" })).status, 202);
-		assert.equal((await post(host.port(), "/queue", { kind: "instruction", reply: "none", text: "behind" })).status, 202);
-		await writeFile(join(host.root, ".pi", "settings.json"), JSON.stringify({ defaultProvider: "openai-codex", defaultModel: "gpt", defaultThinkingLevel: "off" }));
-		host.setIdle(true);
-		await host.emit("agent_settled", { type: "agent_settled" });
-		assert.equal(host.prompts.length, 1);
-		assert.match(host.prompts[0]!, /behind$/);
-		assert.equal(host.journal.records.some((record) => record.type === "work_skipped" && record.reason === "saved-selection"), true);
+		assert.equal((await post(host.port(), "/queue", { kind: "instruction", reply: "none", text: "Already waiting." })).status, 202);
+		const refused = await post(host.port(), "/queue", { kind: "instruction", reply: "none", text: "Not now.", admission: "idle" });
+		assert.equal(refused.status, 409);
+		assert.equal(refused.body.reason, "idle");
+		assert.equal(host.journal.records.filter((record) => record.type === "work_item").length, 1);
 	} finally {
 		await host.emit("session_shutdown", { type: "session_shutdown", reason: "exit" });
 	}
