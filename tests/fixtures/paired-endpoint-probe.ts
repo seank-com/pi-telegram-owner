@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -12,10 +12,14 @@ const settings = join(root, ".pi", "settings.json");
 writeFileSync(settings, JSON.stringify({ defaultProvider: "ollama", defaultModel: "gemma", defaultThinkingLevel: "high" }));
 const log = join(root, "prompts.json");
 const events: unknown[] = [];
-const writeLog = () => writeFileSync(log, JSON.stringify(events));
+const writeLog = () => {
+	writeFileSync(`${log}.next`, JSON.stringify(events));
+	renameSync(`${log}.next`, log);
+};
 let model: { provider: string; id: string } | undefined = { provider: "openai-codex", id: "chat" };
 let thinking = "off";
 let busy = false;
+let settled = Promise.resolve();
 const prompts: string[] = [];
 type Handler = (event: object, ctx: ExtensionContext) => unknown;
 const handlers = new Map<string, Handler[]>();
@@ -26,9 +30,7 @@ const pi = {
 		events.push({ at: "prompt", model: model ? `${model.provider}/${model.id}` : null, thinking, text });
 		writeLog();
 		prompts.push(text);
-		setImmediate(() => {
-			void emit("input", { type: "input", source: "extension", text }).then(() => emit("before_agent_start", { type: "before_agent_start", prompt: text })).then(() => emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", content: "ok" }] })).then(() => emit("agent_settled", { type: "agent_settled" })).then(() => { events.push({ at: "restored", model: model ? `${model.provider}/${model.id}` : null, thinking }); writeLog(); });
-		});
+		settled = new Promise<void>((resolve) => setImmediate(resolve)).then(() => emit("input", { type: "input", source: "extension", text })).then(() => emit("before_agent_start", { type: "before_agent_start", prompt: text })).then(() => emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", content: "ok" }] })).then(() => emit("agent_settled", { type: "agent_settled" })).then(() => { events.push({ at: "restored", model: model ? `${model.provider}/${model.id}` : null, thinking }); writeLog(); });
 	},
 	getThinkingLevel: () => thinking,
 	setThinkingLevel(level: string) { thinking = level; },
@@ -53,6 +55,10 @@ const emit = async (name: string, event: object) => { for (const handler of hand
 await emit("session_start", { type: "session_start", reason: "startup" });
 const port = Number(/endpoint=127\.0\.0\.1:(\d+)/.exec(status)?.[1]);
 const control = createServer((request, response) => {
+	if (request.url === "/settled") {
+		void settled.then(() => response.end("settled"), () => response.writeHead(500).end());
+		return;
+	}
 	if (request.url === "/busy") { busy = true; response.end("busy"); return; }
 	if (request.url === "/flip") {
 		writeFileSync(settings, JSON.stringify({ defaultProvider: "openai-codex", defaultModel: "gpt", defaultThinkingLevel: "off" }));

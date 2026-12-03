@@ -277,7 +277,7 @@ export type JournalRecord =
 	| { type: "activity_started"; jobId: string; messageId: string; destination?: "private" | "group" }
 	| { type: "activity_cleared"; jobId: string; messageId: string; destination?: "private" | "group" }
 	| { type: "interrupted"; jobId: string; reason: string }
-	| { type: "work_skipped"; jobId: string; reason: "higher-priority" | "saved-selection"; timestamp: string };
+	| { type: "work_skipped"; jobId: string; reason: "higher-priority"; timestamp: string };
 
 export interface Job {
 	jobId: string;
@@ -660,7 +660,7 @@ export function recover(records: JournalRecord[], now = Date.now()): Recovery {
 	for (const [order, record] of records.entries()) {
 		if (record.type === "work_item") {
 			validateWorkItem(record);
-			const { type: _type, schemaVersion: _schemaVersion, requireSavedProvider: _legacyConstraint, ...item } = record as typeof record & { requireSavedProvider?: unknown };
+			const { type: _type, schemaVersion: _schemaVersion, ...item } = record;
 			// A quoted reply is sent unanchored because Telegram rejects replies to other bots.
 			const anchor = item.reply.kind === "none" || (item.reply.kind === "group" && item.reply.quote) ? 0 : item.reply.messageId ?? 0;
 			items.push({ jobId: item.itemId, updateId: 0, messageId: anchor, text: renderWorkItemPrompt(item), images: [], item, tier: item.authority, order });

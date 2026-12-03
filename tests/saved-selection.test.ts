@@ -3,7 +3,6 @@ import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { recover, type JournalRecord } from "../src/core.ts";
 import { readSavedSelection } from "../src/preferences.ts";
 import { applySavedSelection, type ChatSelection } from "../src/selection.ts";
 
@@ -37,17 +36,6 @@ function control(current: ChatSelection, catalog: ChatSelection[], fail = false)
 		},
 	};
 }
-
-test("an old saved-provider constraint is ignored and is not a public field", () => {
-	const record = {
-		type: "work_item", schemaVersion: 1, itemId: "11111111-1111-1111-1111-111111111111",
-		channel: "endpoint", authority: "owner", sender: "old", text: "legacy", reply: { kind: "none" },
-		timestamp: "2026-12-03T00:00:00.000Z", requireSavedProvider: "ollama",
-	} as JournalRecord;
-	const recovered = recover([record]);
-	assert.equal(recovered.queued.length, 1);
-	assert.equal("requireSavedProvider" in (recovered.queued[0]?.item ?? {}), false);
-});
 
 test("saved selection is distinct from the current chat model", async () => {
 	const root = await settings({ defaultProvider: "ollama", defaultModel: "gemma", defaultThinkingLevel: "low", modelThinkingLevels: { "ollama/gemma": "high" } });
