@@ -96,13 +96,14 @@ function extensionHarness() {
 	let idle = true;
 	let model: { provider: string; id: string } | undefined;
 	let thinking = "off";
+	let failSend = false;
 	let onBatch: ((updates: TelegramUpdate[]) => Promise<number | undefined>) | undefined;
 	type Handler = (event: any, ctx: ExtensionContext) => unknown;
 	const handlers = new Map<string, Handler[]>();
 	const pi = {
 		on(name: string, handler: Handler) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
 		registerCommand() {}, registerTool() {},
-		sendUserMessage(text: string) { prompts.push(text); },
+		sendUserMessage(text: string) { if (failSend) throw new Error("dispatch failed"); prompts.push(text); },
 		getThinkingLevel: () => thinking,
 		setThinkingLevel(level: string) { thinking = level; },
 		async setModel(next: { provider: string; id: string }) { model = next; return true; },
@@ -129,6 +130,9 @@ function extensionHarness() {
 		port: () => Number(/endpoint=127\.0\.0\.1:(\d+)/.exec(status)?.[1]),
 		status: () => status,
 		setIdle(value: boolean) { idle = value; },
+		set failSend(value: boolean) { failSend = value; },
+		model: () => model,
+		thinking: () => thinking,
 		setModel(value: typeof model) { model = value; },
 		batch: (updates: TelegramUpdate[]) => onBatch!(updates),
 	};
@@ -242,6 +246,37 @@ test("a saved-provider constraint refuses enqueue when the default is missing an
 	} finally {
 		await host.emit("session_shutdown", { type: "session_shutdown", reason: "exit" });
 	}
+});
+
+test("a saved-selection skip drains the next eligible item without another wake", async () => {
+	const host = extensionHarness();
+	try {
+		await host.emit("session_start", { type: "session_start", reason: "startup" });
+		host.setIdle(false);
+		host.setModel({ provider: "openai-codex", id: "chat" });
+		assert.equal((await post(host.port(), "/queue", { kind: "instruction", reply: "none", text: "constrained", requireSavedProvider: "ollama" })).status, 202);
+		assert.equal((await post(host.port(), "/queue", { kind: "instruction", reply: "none", text: "behind" })).status, 202);
+		await writeFile(join(host.root, ".pi", "settings.json"), JSON.stringify({ defaultProvider: "openai-codex", defaultModel: "gpt", defaultThinkingLevel: "off" }));
+		host.setIdle(true);
+		await host.emit("agent_settled", { type: "agent_settled" });
+		assert.equal(host.prompts.length, 1);
+		assert.match(host.prompts[0]!, /behind$/);
+		assert.equal(host.journal.records.some((record) => record.type === "work_skipped" && record.reason === "saved-selection"), true);
+	} finally {
+		await host.emit("session_shutdown", { type: "session_shutdown", reason: "exit" });
+	}
+});
+
+test("a dispatch error restores the chat selection", async () => {
+	const host = extensionHarness();
+	await host.emit("session_start", { type: "session_start", reason: "startup" });
+	host.setModel({ provider: "openai-codex", id: "chat" });
+	host.failSend = true;
+	assert.equal((await post(host.port(), "/queue", { kind: "instruction", reply: "none", text: "boom" })).status, 202);
+	assert.equal(host.prompts.length, 0);
+	assert.equal(host.model()?.provider, "openai-codex");
+	assert.equal(host.thinking(), "off");
+	await host.emit("session_shutdown", { type: "session_shutdown", reason: "exit" });
 });
 
 test("an idle-only instruction is refused without a queue receipt when work is pending", async () => {

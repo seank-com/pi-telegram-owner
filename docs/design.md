@@ -966,7 +966,7 @@ the private chat while delivery keeps retrying.
     "source": "label", "id": "optional idempotency key", "admission": "queue" | "idle"}`
     from local automation: an owner-authority instruction in the third dispatch
     order. The final reply goes to the private chat, the group, or nowhere.
-    Omitted `admission` means queue-and-wait. Optional `requireSavedProvider` is an eligibility constraint, not a model override. A queued local instruction with no override runs the saved project selection, then restores the prior chat selection without writing defaults. If that selection cannot be verified or applied, or the constraint no longer matches, the instruction ends with `work_skipped` reason `saved-selection` and no prompt. `idle` refuses without a journal
+    Omitted `admission` means queue-and-wait. Optional `requireSavedProvider` is an eligibility constraint, not a model override. A queued local instruction with no override runs the saved project selection, then restores the prior chat selection without writing defaults. If that selection cannot be verified or applied, or the constraint no longer matches, the instruction ends with `work_skipped` reason `saved-selection` and no prompt. That skip does not wait for another wake; the same dispatch continues to the next eligible item. `idle` refuses without a journal
     record or Telegram notice when a turn is active, work is already queued,
     a command is pending, or a private batch is still open. If higher-priority
     work arrives after that admission and before it starts, the instruction is

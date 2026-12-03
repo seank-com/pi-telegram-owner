@@ -61,6 +61,27 @@ test("local dispatch applies the saved pair and restores the chat selection", as
 	assert.equal(second.api.current()?.provider, "ollama");
 });
 
+test("a cancelled apply restores only after the host accepts the model", async () => {
+	const chat = { provider: "openai-codex", id: "gpt", thinking: "off" };
+	const saved = { provider: "ollama", id: "gemma" };
+	const before = control(chat, [chat, saved]);
+	const thrown = { ...before.api, setModel: async () => { throw new Error("cancelled"); } };
+	assert.equal((await applySavedSelection({ provider: "ollama", model: "gemma", thinking: "low" }, undefined, thrown)).ok, false);
+	assert.equal(before.api.current()?.provider, "openai-codex");
+	const after = control(chat, [chat, saved]);
+	let threw = false;
+	const accepted = {
+		...after.api,
+		setThinkingLevel(level: string) {
+			if (!threw) { threw = true; throw new Error("cancelled after accept"); }
+			after.api.setThinkingLevel(level);
+		},
+	};
+	assert.equal((await applySavedSelection({ provider: "ollama", model: "gemma", thinking: "low" }, undefined, accepted)).ok, false);
+	assert.equal(after.api.current()?.provider, "openai-codex");
+	assert.equal(after.api.thinking(), "off");
+});
+
 test("selection failure does not substitute the chat model", async () => {
 	const chat = { provider: "openai-codex", id: "gpt", thinking: "off" };
 	const missing = control(chat, [chat]);

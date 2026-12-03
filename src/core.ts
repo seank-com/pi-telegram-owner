@@ -1499,13 +1499,14 @@ export class TelegramOwnerBridge {
 		await this.sealReadyBatches();
 		await this.skipSupersededIdleWork();
 		const collectingPrivate = this.nextBatchReadyDelayMs !== undefined;
-		const job = recover(this.records, this.now()).queued.find((candidate) =>
+		let job = recover(this.records, this.now()).queued.find((candidate) =>
 			(!collectingPrivate || dispatchRank(candidate) === 0) && (canDispatch?.(candidate) ?? true));
-		if (!job) return undefined;
-		if (beforePrompt && await beforePrompt(job) === "skip") {
+		while (job && beforePrompt && await beforePrompt(job) === "skip") {
 			await this.append({ type: "work_skipped", jobId: job.jobId, reason: "saved-selection", timestamp: new Date(this.now()).toISOString() });
-			return undefined;
+			job = recover(this.records, this.now()).queued.find((candidate) =>
+				(!collectingPrivate || dispatchRank(candidate) === 0) && (canDispatch?.(candidate) ?? true));
 		}
+		if (!job) return undefined;
 		const archived = this.capturedMedia(job.jobId, "in").map((record) => record.attachment);
 		const captured = job.images.length ? await resolveImages?.(job.images, archived) : undefined;
 		if (job.images.length && !captured) throw new Error("No Telegram image resolver configured");
