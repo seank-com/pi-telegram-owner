@@ -981,6 +981,7 @@ export class TelegramOwnerBridge {
 			sender: "the owner",
 			reply: parent.messageId > 0 ? { kind: "private" as const, messageId: parent.messageId } : { kind: "private" as const },
 		};
+		const restriction = (parent.item?.context ?? []).filter((line) => line.startsWith("Informational result for completed request ") && line.endsWith("Do not resume its old destination."));
 		return this.admitItem({
 			channel: audience.channel,
 			authority: audience.authority,
@@ -988,8 +989,9 @@ export class TelegramOwnerBridge {
 			text: input.text,
 			reply: audience.reply,
 			followUp: true,
-			context: ["Follow-up queued from the active turn."],
-			idempotencyKey: `self-queue:${toolCallId}`,
+			...(parent.item?.information ? { information: true } : {}),
+			context: ["Follow-up queued from the active turn.", ...restriction],
+			idempotencyKey: `self-queue:${parent.jobId}:${toolCallId}`,
 			...(input.model ? { model: input.model } : {}),
 			...(input.thinking ? { thinking: input.thinking } : {}),
 		});
