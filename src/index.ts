@@ -1,4 +1,4 @@
-import { LocalSelectors, type SelectorTransport } from "./selectors.ts";
+import { LocalSelectors, selectableCatalog, type SelectorTransport } from "./selectors.ts";
 import { saveProjectPreferences } from "./preferences.ts";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
@@ -254,7 +254,6 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		const transportFor = (item: WorkItem | undefined): ChatTransport | undefined => {
 			const deps = runtimeDependencies;
 			if (!deps) return undefined;
-			if (item?.reply.kind === "none") return undefined;
 			if (!deps.sendActivity && !deps.editActivity && !deps.deleteActivity) return undefined;
 			const missing = (operation: string) => async (): Promise<never> => { throw new Error(`Telegram activity ${operation} is not configured`); };
 			return {
@@ -268,7 +267,10 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		const anchorOf = (job: Job): number | undefined => job.item
 			? (job.item.reply.kind === 'private' ? job.item.reply.messageId : undefined)
 			: (job.messageId > 0 ? job.messageId : undefined);
-		const activityContext = (item: WorkItem | undefined): string | undefined => replyContextLine(item) ?? (item?.reply.kind === 'group' ? 'Group chat' : undefined);
+		const activityContext = (item: WorkItem | undefined): string | undefined => {
+			if (item?.channel === "endpoint") return item.sender.replace(/[\r\n]+/g, " ").trim() || undefined;
+			return replyContextLine(item) ?? (item?.reply.kind === "group" ? "Group chat" : undefined);
+		};
 		const routeItemReply = (item: WorkItem) => (item.reply.kind === "group" ? groupRuntime?.transport.sendReply : undefined);
 
 		const serialized = <T>(work: () => Promise<T>): Promise<T> => {
@@ -423,10 +425,11 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		const postQueuedNotices = async (): Promise<void> => {
 			if (!bridge || connection.phase === "stopping") return;
 			for (const [position, job] of bridge.queuedJobs.entries()) {
-				if (job.item?.admission === "idle") continue;
+				if (job.item?.admission === "idle" || job.item?.reply.kind === "none") continue;
 				if (job.jobId !== bridge.activeJob?.jobId) feedbackMessages.get(job.jobId)?.update(queuedNoticeText(agentLabel, position));
 			}
 			for (const { job, position } of bridge.jobsAwaitingQueuedNotice()) {
+				if (job.item?.reply.kind === "none") continue;
 				const text = queuedNoticeText(agentLabel, position);
 				feedbackFor(job, text)?.update(text);
 			}
@@ -920,6 +923,12 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 				}
 			},
 			coordinate: async (body) => (groupRuntime ? groupRuntime.acceptCoordination(body) : { status: 409, body: { error: "The group chat is not configured" } }),
+			models: async () => {
+				if (generation !== ownGeneration || switching || hostTransition || !currentContext) return { status: 503, body: { error: "Model catalog is unavailable" } };
+				const models = selectableCatalog(currentContext);
+				if (!models) return { status: 503, body: { error: "Model catalog is unavailable" } };
+				return { status: 200, body: { models } };
+			},
 			status: async () => {
 				const saved = await readSavedSelection(currentContext?.cwd ?? "", CONFIG_DIR_NAME).catch(() => null);
 				return {

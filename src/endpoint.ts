@@ -13,6 +13,7 @@ export interface QueueEndpointHandlers {
 	queue(body: unknown): Promise<EndpointResponse>;
 	coordinate(body: unknown): Promise<EndpointResponse>;
 	status(): Promise<EndpointResponse>;
+	models?(): Promise<EndpointResponse>;
 }
 
 export interface QueueEndpoint {
@@ -95,7 +96,11 @@ async function route(request: IncomingMessage, handlers: QueueEndpointHandlers):
 		if (request.method !== "GET") return { status: 405, body: { error: "Use GET /status" } };
 		return handlers.status();
 	}
-	if (path !== "/queue" && path !== "/coordinate") return { status: 404, body: { error: "Unknown path; use POST /queue, POST /coordinate or GET /status" } };
+	if (path === "/models") {
+		if (request.method !== "GET") return { status: 405, body: { error: "Use GET /models" } };
+		return handlers.models?.() ?? { status: 503, body: { error: "Model catalog is unavailable" } };
+	}
+	if (path !== "/queue" && path !== "/coordinate") return { status: 404, body: { error: "Unknown path; use POST /queue, POST /coordinate, GET /status or GET /models" } };
 	if (request.method !== "POST") return { status: 405, body: { error: `Use POST ${path}` } };
 	let body: unknown;
 	try {

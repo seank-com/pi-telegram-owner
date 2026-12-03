@@ -98,6 +98,9 @@ function extensionHarness() {
 	let model: { provider: string; id: string } | undefined;
 	let thinking = "off";
 	let failSend = false;
+	let catalog = true;
+	const scopedModels: Array<{ model: { provider: string; id: string } }> = [];
+	const typingSignals: AbortSignal[] = [];
 	let onBatch: ((updates: TelegramUpdate[]) => Promise<number | undefined>) | undefined;
 	type Handler = (event: any, ctx: ExtensionContext) => unknown;
 	const handlers = new Map<string, Handler[]>();
@@ -114,11 +117,19 @@ function extensionHarness() {
 		source: { async start(handler) { onBatch = handler; return async () => {}; } },
 		async sendReply(text, replyTo) { calls.push(`reply:${replyTo}:${text}`); return "500"; },
 		async sendActivity(text, _signal, replyTo) { calls.push(`activity:${replyTo}:${text}`); return "600"; },
-		async editActivity() {}, async deleteActivity(id) { calls.push(`delete:${id}`); },
+		async editActivity(_id, text) { calls.push(`edit:${text}`); }, async deleteActivity(id) { calls.push(`delete:${id}`); },
+		async sendTyping(signal?: AbortSignal) { if (signal) typingSignals.push(signal); },
 	} })(pi);
 	const ctx = {
 		cwd: root, isIdle: () => idle,
-		modelRegistry: { find: (provider: string, id: string) => id === "missing" ? undefined : { provider, id } },
+		scopedModels,
+		modelRegistry: {
+			find: (provider: string, id: string) => id === "missing" ? undefined : { provider, id },
+			getAvailable: () => catalog ? [
+				{ provider: "openai-codex", id: "reason", reasoning: true, thinkingLevelMap: { max: "on" } },
+				{ provider: "ollama", id: "text", reasoning: false, baseUrl: "http://secret.invalid", apiKey: "secret" },
+			] : undefined,
+		},
 		get model() { return model; },
 		sessionManager: { getSessionId: () => "endpoint", getBranch: () => [] },
 		ui: { setStatus: (_key: string, value?: string) => { status = value ?? ""; }, notify() {} },
@@ -136,6 +147,9 @@ function extensionHarness() {
 		thinking: () => thinking,
 		setModel(value: typeof model) { model = value; },
 		batch: (updates: TelegramUpdate[]) => onBatch!(updates),
+		scopedModels,
+		hideCatalog() { catalog = false; },
+		typingSignals,
 	};
 }
 
@@ -181,7 +195,7 @@ test("an instruction is durably queued, runs as an owner-authority turn and repl
 	host.setIdle(true);
 	await host.emit("agent_settled", { type: "agent_settled" });
 	assert.ok(host.calls.includes("reply:undefined:Set an early alarm."));
-	assert.ok(host.calls.includes("activity:undefined:Thinking (context recalculating)"));
+	assert.ok(host.calls.includes("activity:undefined:nightly-calendar\nThinking (context recalculating)"));
 	const idleStatus = await (await fetch(`http://127.0.0.1:${port}/status`)).json();
 	assert.equal(idleStatus.ownerActivity.lastOwnerMessageAt, null);
 	assert.equal(typeof idleStatus.ownerActivity.lastAgentMessageAt, "string");
@@ -299,7 +313,7 @@ test("an instruction queued while busy gets an unanchored queued notice in the p
 	host.setIdle(false);
 	assert.equal((await post(host.port(), "/queue", { kind: "instruction", reply: "private", text: "Later." })).status, 202);
 	await waitFor(() => host.calls.length > 0);
-	assert.deepEqual(host.calls, ["activity:undefined:Queued: Agent is busy and will start this next."]);
+	assert.deepEqual(host.calls, ["activity:undefined:local automation\nQueued: Agent is busy and will start this next."]);
 	await host.emit("session_shutdown", { type: "session_shutdown", reason: "exit" });
 });
 
@@ -337,4 +351,83 @@ test("a peer call to a closed port is reported as unreachable, with no deadline 
 	assert.deepEqual(await postToPeer(port, "/queue", {}), { status: 202, body: { slow: true } }, "a slow peer is waited for");
 	await endpoint.close();
 	assert.deepEqual(await postToPeer(port, "/queue", {}), { unreachable: true });
+});
+
+test("GET /models lists selectable pairs and no credentials", async () => {
+	const host = extensionHarness();
+	try {
+		await host.emit("session_start", { type: "session_start", reason: "startup" });
+		const listed = await (await fetch(`http://127.0.0.1:${host.port()}/models`)).json();
+		assert.deepEqual(listed.models.map((item: { id: string }) => item.id), ["ollama/text", "openai-codex/reason"]);
+		assert.deepEqual(listed.models[0].thinking, ["off"]);
+		assert.ok(listed.models[1].thinking.includes("low") && listed.models[1].thinking.includes("max") && !listed.models[1].thinking.includes("xhigh"));
+		assert.equal(JSON.stringify(listed).includes("secret"), false);
+		host.scopedModels.push({ model: { provider: "ollama", id: "text" } });
+		const scoped = await (await fetch(`http://127.0.0.1:${host.port()}/models`)).json();
+		assert.deepEqual(scoped.models.map((item: { id: string }) => item.id), ["ollama/text"]);
+		host.hideCatalog();
+		assert.equal((await fetch(`http://127.0.0.1:${host.port()}/models`)).status, 503);
+		assert.equal((await post(host.port(), "/models", {})).status, 405);
+	} finally {
+		await host.emit("session_shutdown", { type: "session_shutdown", reason: "exit" });
+	}
+});
+
+test("a started no-reply instruction shows its source card and clears it without a reply", async () => {
+	const host = extensionHarness();
+	try {
+		await host.emit("session_start", { type: "session_start", reason: "startup" });
+		host.setIdle(false);
+		assert.equal((await post(host.port(), "/queue", { kind: "instruction", reply: "private", text: "holding" })).status, 202);
+		assert.equal((await post(host.port(), "/queue", { kind: "instruction", reply: "none", admission: "idle", source: "nightly", text: "not now" })).status, 409);
+		assert.equal(host.calls.some((call) => call.includes("nightly")), false);
+		host.setIdle(true);
+		await host.emit("agent_settled", { type: "agent_settled" });
+		const holding = host.prompts.at(-1)!;
+		await host.emit("input", { type: "input", source: "extension", text: holding });
+		await host.emit("before_agent_start", { type: "before_agent_start", prompt: holding });
+		await host.emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", content: "held" }] });
+		await host.emit("agent_settled", { type: "agent_settled" });
+		host.setIdle(false);
+		assert.equal((await post(host.port(), "/queue", { kind: "instruction", reply: "none", admission: "idle", source: "nightly", text: "skip me" })).status, 202);
+		await host.batch([{ update_id: 40, message: { message_id: 400, text: "owner first", chat: { id: CHAT, type: "private" }, from: { id: OWNER } } }]);
+		host.setIdle(true);
+		await host.emit("agent_settled", { type: "agent_settled" });
+		assert.equal(host.calls.some((call) => call.includes("nightly")), false);
+		assert.ok(host.journal.records.some((record) => record.type === "work_skipped"));
+		const ownerPrompt = host.prompts.at(-1)!;
+		await host.emit("input", { type: "input", source: "extension", text: ownerPrompt });
+		await host.emit("before_agent_start", { type: "before_agent_start", prompt: ownerPrompt });
+		await host.emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", content: "owner done" }] });
+		await host.emit("agent_settled", { type: "agent_settled" });
+
+		const repliesBefore = host.calls.filter((call) => call.startsWith("reply:")).length;
+		const deletesBefore = host.calls.filter((call) => call.startsWith("delete:")).length;
+		const started = await post(host.port(), "/queue", { kind: "instruction", reply: "none", source: "nightly\ncalendar", text: "look" });
+		assert.equal(started.status, 202);
+		const prompt = host.prompts.at(-1)!;
+		await host.emit("input", { type: "input", source: "extension", text: prompt });
+		await host.emit("before_agent_start", { type: "before_agent_start", prompt });
+		await waitFor(() => host.calls.some((call) => call.startsWith("activity:") && call.includes("nightly calendar\n")));
+		assert.ok(host.typingSignals.length > 0);
+		await host.emit("tool_execution_start", { type: "tool_execution_start", toolCallId: "tool-1", toolName: "bash" });
+		await waitFor(() => host.calls.some((call) => call.startsWith("edit:nightly calendar\nUsing bash")));
+		await host.emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", content: "done" }] });
+		await host.emit("agent_settled", { type: "agent_settled" });
+		await waitFor(() => host.calls.filter((call) => call.startsWith("delete:")).length > deletesBefore);
+		assert.equal(host.calls.filter((call) => call.startsWith("reply:")).length, repliesBefore);
+		assert.equal(host.typingSignals.at(-1)?.aborted, true);
+
+		assert.equal((await post(host.port(), "/queue", { kind: "instruction", reply: "none", source: "nightly calendar", text: "again" })).status, 202);
+		const cancelled = host.prompts.at(-1)!;
+		await host.emit("input", { type: "input", source: "extension", text: cancelled });
+		await host.emit("before_agent_start", { type: "before_agent_start", prompt: cancelled });
+		await waitFor(() => host.calls.filter((call) => call.startsWith("activity:")).length > 1);
+		await host.emit("agent_end", { type: "agent_end", messages: [{ role: "assistant", stopReason: "aborted" }] });
+		await host.emit("agent_settled", { type: "agent_settled" });
+		await waitFor(() => host.calls.filter((call) => call.startsWith("delete:")).length > deletesBefore + 1);
+		assert.equal(host.calls.filter((call) => call.startsWith("reply:")).length, repliesBefore);
+	} finally {
+		await host.emit("session_shutdown", { type: "session_shutdown", reason: "exit" });
+	}
 });

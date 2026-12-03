@@ -967,7 +967,7 @@ the private chat while delivery keeps retrying.
   - `{"kind": "instruction", "text": "...", "reply": "private" | "group" | "none",
     "source": "label", "id": "optional idempotency key", "admission": "queue" | "idle"}`
     from local automation: an owner-authority instruction in the third dispatch
-    order. The final reply goes to the private chat, the group, or nowhere.
+    order. The final reply goes to the private chat, the group, or nowhere. A started `reply: none` turn still shows a private activity card and typing. The card header is the instruction source and stays above the changing intent. Completion or cancellation clears the card and typing and sends no final reply. An idle refusal, or a skip before the turn starts, stays silent.
     Omitted `admission` means queue-and-wait. Optional `model` is `provider/model` and optional `thinking` is a known level. They are stored on the work item. At dispatch, an omitted choice uses the saved project default, not a forced provider. The effective pair is applied before the prompt and the prior chat selection is restored in process, without writing defaults. If that pair cannot be applied, the instruction fails with a visible reply and the current chat model is not substituted. `idle` refuses without a journal
     record or Telegram notice when a turn is active, work is already queued,
     a command is pending, or a private batch is still open. If higher-priority
@@ -975,6 +975,7 @@ the private chat while delivery keeps retrying.
     terminally skipped with a `work_skipped` record. There is no timer and no
     Telegram notice. Repeating an `id` returns the original item instead of
     queuing a duplicate.
+- `GET /models` lists the selectable `provider/model` IDs and the thinking levels `POST /queue` accepts for each. It uses the same public catalog and capability helper as `/model`. An empty session scope means every available model. The response has no credentials, endpoints, or provider authentication. If the host catalog cannot be read, or a session transition is open, the endpoint returns 503 instead of a guessed list.
 - `POST /coordinate` carries coordination between agents:
   - `{"kind": "claimed", "messageId": N, "agent": "username"}`: the receiver
     confirms the claim in the shared journal before acting on it.
