@@ -6,6 +6,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { parse } from "parse5";
 import { parse as parseYaml } from "yaml";
 
+import { batchPromptText, ownerPromptText } from "./core.ts";
 import { TelegramMarkdownProjector, type PublicationResult } from "./markdown-projector.ts";
 import { GROUP_OWNER_SENDER, GroupJournal, type GroupJournalOptions, type GroupMessage } from "./group-journal.ts";
 import { markdownCompatibilityKey, markdownToPlainText, TELEGRAM_FORMAT_COMPAT_VERSION, telegramSafeHref } from "./format.ts";
@@ -204,7 +205,7 @@ async function safeSource(root: string, relativePath: string, maxBytes: number):
 	} finally { await handle.close(); }
 }
 
-interface JournalCorrelation { sessionId: string; text: string; replyText?: string; }
+interface JournalCorrelation { sessionId: string; text: string; promptText: string; replyText?: string; }
 async function readJournal(path: string | undefined): Promise<{ correlations: Map<string, JournalCorrelation>; identity: { size: number; sha256: string } | null }> {
 	if (!path) return { correlations: new Map(), identity: null };
 	const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -213,13 +214,13 @@ async function readJournal(path: string | undefined): Promise<{ correlations: Ma
 		if (!before.isFile() || before.nlink !== 1 || before.size > 64 * 1024 * 1024 || (before.mode & 0o077) !== 0 || (process.getuid && before.uid !== process.getuid())) throw new ImportValidationError("JOURNAL_UNSAFE");
 		const bytes = await handle.readFile(); const after = await handle.stat();
 		if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || !bytes.toString("utf8").endsWith("\n")) throw new ImportValidationError("JOURNAL_CHANGED");
-		const updates = new Map<string, string>(); const batches = new Map<string, { revision: number; text: string }>(); const dispatches = new Map<string, string>(); const replies = new Map<string, string>();
+		const updates = new Map<string, NonNullable<Parameters<typeof batchPromptText>[1][number]>>(); const batches = new Map<string, Parameters<typeof batchPromptText>[0]>(); const dispatches = new Map<string, string>(); const replies = new Map<string, string>();
 		for (const line of bytes.toString("utf8").slice(0, -1).split("\n")) {
 			const record = strictJson(line) as any;
 			if (record?.type === "update" && record.disposition === "accepted" && typeof record.jobId === "string" && typeof record.text === "string") {
-				if (updates.has(record.jobId) && updates.get(record.jobId) !== record.text) throw new ImportValidationError("JOURNAL_CORRUPT"); updates.set(record.jobId, record.text);
+				if (updates.has(record.jobId) && updates.get(record.jobId)?.text !== record.text) throw new ImportValidationError("JOURNAL_CORRUPT"); updates.set(record.jobId, record);
 			} else if (record?.type === "inbound_batch" && record.schemaVersion === 1 && typeof record.batchId === "string" && Number.isSafeInteger(record.revision) && typeof record.text === "string") {
-				const previous = batches.get(record.batchId); if (previous && record.revision !== previous.revision + 1) throw new ImportValidationError("JOURNAL_CORRUPT"); batches.set(record.batchId, { revision: record.revision, text: record.text });
+				const previous = batches.get(record.batchId); if (previous && record.revision !== previous.revision + 1) throw new ImportValidationError("JOURNAL_CORRUPT"); batches.set(record.batchId, record);
 			} else if (record?.type === "dispatched" && typeof record.jobId === "string" && typeof record.sessionId === "string") {
 				if (dispatches.has(record.jobId) && dispatches.get(record.jobId) !== record.sessionId) throw new ImportValidationError("JOURNAL_CORRUPT"); dispatches.set(record.jobId, record.sessionId);
 			} else if (record?.type === "reply_ready" && typeof record.jobId === "string" && typeof record.text === "string") {
@@ -227,7 +228,14 @@ async function readJournal(path: string | undefined): Promise<{ correlations: Ma
 			}
 		}
 		const correlations = new Map<string, JournalCorrelation>();
-		for (const [jobId, sessionId] of dispatches) { const text = updates.get(jobId) ?? batches.get(jobId)?.text; if (text !== undefined) correlations.set(jobId, { sessionId, text, ...(replies.has(jobId) ? { replyText: replies.get(jobId)! } : {}) }); }
+		for (const [jobId, sessionId] of dispatches) {
+			const update = updates.get(jobId);
+			const batch = batches.get(jobId);
+			const text = update?.text ?? batch?.text;
+			if (text === undefined) continue;
+			const promptText = update ? ownerPromptText(update) : batchPromptText(batch!, batch!.memberJobIds.map((id) => updates.get(id)));
+			correlations.set(jobId, { sessionId, text, promptText, ...(replies.has(jobId) ? { replyText: replies.get(jobId)! } : {}) });
+		}
 		return { correlations, identity: { size: bytes.length, sha256: hash(bytes) } };
 	} finally { await handle.close(); }
 }
@@ -519,7 +527,7 @@ async function readPiSessions(root: string, rootId: string, requestedPaths: stri
 				if (marker) {
 					const markerJobId = marker[1]!;
 					const remainder = markdown.slice(marker[0].length); const correlation = correlations.get(markerJobId);
-					if (correlation && correlation.sessionId === header.id && remainder === correlation.text) { markdown = correlation.text; transportJobId = markerJobId; }
+					if (correlation && correlation.sessionId === header.id && (remainder === correlation.promptText || remainder === correlation.text)) { markdown = remainder; transportJobId = markerJobId; }
 					else if (correlation) throw new ImportValidationError("JOURNAL_CORRELATION_CONFLICT");
 					else transportStrippedMarkdown = remainder;
 				}

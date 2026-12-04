@@ -248,7 +248,7 @@ test("save with no current model leaves project settings untouched", async t => 
 });
 
 test("ordinary command parsing stays separate from advertised local selectors", () => {
-	assert.deepEqual(TELEGRAM_OWNER_COMMANDS.map(({ name }) => name), ["help", "status", "stop", "compact", "new", "save"]);
+	assert.deepEqual(TELEGRAM_OWNER_COMMANDS.map(({ name }) => name), ["help", "status", "stop", "compact", "new", "reload", "save"]);
 	assert.deepEqual(parseTelegramOwnerCommand("/save"), { kind: "known", name: "save" });
 	assert.deepEqual(parseTelegramOwnerCommand("/save extra"), { kind: "unknown", token: "/save" });
 	assert.deepEqual(parseTelegramOwnerCommand(" /status "), { kind: "known", name: "status" });
@@ -264,6 +264,7 @@ test("ordinary command parsing stays separate from advertised local selectors", 
 		"/stop - Stop the current run.",
 		"/compact - Compact the current session context.",
 		"/new - Start a fresh session.",
+		"/reload - Reload extensions, skills, prompts, themes, and context files.",
 		"/save - Save this project's model and thinking defaults.",
 		"/model - Choose the active model.",
 		"/thinking - Choose the thinking level.",
@@ -749,6 +750,44 @@ test("new replaces the session and visibly cancels queued private work without r
 	await second.poll([update(40, "/new"), update(41, "preserve this update")]);
 	assert.equal(second.replies.length, 2, "duplicate updates do not duplicate reset or cancellation replies");
 	assert.equal(second.sentMessages.length, 0, "duplicate updates do not revive cancelled work");
+});
+
+test("reload is owner-only, keeps queued work, and reports from the replacement runtime", async () => {
+	const journal = new MemoryJournal();
+	const first = createHarness(journal);
+	await first.emit("session_start", { reason: "startup" });
+	await first.poll([update(60, "/reload", owner + 1)]);
+	assert.equal(first.sentMessages.length, 0);
+	assert.equal(first.replies.length, 0);
+	assert.equal(journal.records.some((record) => record.type === "command_started"), false);
+
+	await first.poll([update(61, "/reload"), update(62, "keep this queued")]);
+	assert.equal(first.replies.length, 0, "the old runtime must not report reload success");
+	assert.equal(first.sentMessages.length, 1);
+	const internal = String(first.sentMessages[0].content);
+	assert.match(internal, /^\/telegram-reload /);
+	const jobId = internal.slice("/telegram-reload ".length);
+	let reloads = 0;
+	const pending = first.commands.get("telegram-reload")?.(jobId, {
+		reload: async () => {
+			reloads += 1;
+		},
+	});
+	await pending;
+	assert.equal(reloads, 1);
+	assert.equal(first.replies.length, 0, "success is not written before the new runtime starts");
+	await first.emit("session_shutdown", { reason: "reload" });
+
+	const next = {
+		...first.ctx,
+		sessionManager: { getSessionId: () => "session-after-reload", getBranch: () => [] },
+		getContextUsage: () => ({ tokens: 10, contextWindow: 100_000, percent: 10 }),
+	};
+	const second = createHarness(journal);
+	await second.emit("session_start", { reason: "reload" }, next);
+	assert.match(second.replies[0]?.text ?? "", /Reloaded extensions, skills, prompts, themes, and context files\.\nSession: session-after-reload/);
+	assert.match(second.replies[0].text, /Context: 10% of 100k/);
+	assert.equal(second.sentMessages.some((message) => String(message.content).includes("keep this queued")), true);
 });
 
 test("an uncertain state-changing command is not replayed after an ordinary restart", async () => {

@@ -277,6 +277,7 @@ test("a request with telegram_group_send wakes the mentioned peer, whose answer 
 	const { agents, shared } = await twoAgents(t);
 	await waitFor(() => agents.a.status().includes("group=verified") && agents.b.status().includes("group=verified"));
 	const send = agents.a.tools.get("telegram_group_send");
+	assert.match(send.description, /Agent B \(@example_agent_b_bot\)/);
 	const result = await send.execute("call-1", { kind: "request", recipients: ["@example_agent_b_bot"], text: "@example_agent_b_bot what is the deploy status?" });
 	const requestId = result.details.messageId as number;
 	await waitFor(() => agents.b.prompts.length === 1);
@@ -708,10 +709,11 @@ test("a group image that cannot be read is left out without blocking private wor
 	agent.setIdle(true);
 	await agent.emit("agent_settled", { type: "agent_settled" });
 	await waitFor(() => agent.prompts.length === 1);
-	assert.deepEqual(agent.promptImages[0], [], "the unreadable image is left out");
-	await agent.runTurn("Answered without the image.");
+	assert.match(agent.prompts[0]!, /private question$/, "private owner work is not held behind the group item");
+	await agent.runTurn("Answered the private question.");
 	await waitFor(() => agent.prompts.length === 2);
-	assert.match(agent.prompts[1]!, /private question$/);
+	assert.match(agent.prompts[1]!, /@example_agent_a_bot see/);
+	assert.deepEqual(agent.promptImages[1], [], "the unreadable image is left out");
 });
 
 test("service messages such as pins are not conversation and start no work", async (t) => {
@@ -913,13 +915,16 @@ test('Requests insert missing recipient mentions in published and journaled text
  await assert.rejects(workSend(agents.a,'mention-both',{...input,text:'Changed assignment.'}),/conflicts/);
 });
 
-test('Requests preserve existing case-insensitive mentions and do not turn unrelated mentions into recipients',async t=>{
+test('Requests preserve existing case-insensitive mentions and reject undeclared sister mentions',async t=>{
  const {agents,shared}=await threeAgents(t);
  await workSend(agents.a,'mention-part',{kind:'request',recipients:['@example_agent_b_bot','@example_agent_c_bot'],text:'@EXAMPLE_AGENT_B_BOT return a marker.'});
- await workSend(agents.a,'mention-complete',{kind:'request',recipients:['@example_agent_b_bot'],text:'Ask @example_agent_b_bot; @example_agent_c_bot is context only.'});
+ const before = agents.a.api.sent.length;
+ await assert.rejects(workSend(agents.a,'mention-extra',{kind:'request',recipients:['@example_agent_b_bot'],text:'Ask @example_agent_b_bot; @example_agent_c_bot is context only.'}), /requires kind request/);
+ assert.equal(agents.a.api.sent.length, before);
+ await workSend(agents.a,'mention-complete',{kind:'request',recipients:['@example_agent_b_bot'],text:'Ask @example_agent_b_bot.'});
  const messages=await shared.timeline({chatId:GROUP,limit:10});
  assert.equal(messages[0]?.text,'@example_agent_c_bot\n\n@EXAMPLE_AGENT_B_BOT return a marker.');
- assert.equal(messages[1]?.text,'Ask @example_agent_b_bot; @example_agent_c_bot is context only.');
+ assert.equal(messages[1]?.text,'Ask @example_agent_b_bot.');
  assert.deepEqual(messages[1]?.work?.kind==='request'&&messages[1].work.recipients,[202]);
 });
 
@@ -937,8 +942,13 @@ test('accepted Requests predating mention insertion recover without rewriting or
 test('strict work kinds and explicit recipients reject ambiguous sends before publication',async(t)=>{
  const {agents}=await twoAgents(t);await verified(agents);const before=agents.a.api.sent.length;
  for(const input of [{text:'implicit request'},{kind:'request',text:'missing recipients'},{kind:'request',text:'unknown',recipients:['@unknown_agent_bot']},{kind:'notify',text:'cross-kind',requestId:'wrong'},{kind:'reply',text:'no obligation',requestId:'unknown'}])await assert.rejects(workSend(agents.a,JSON.stringify(input),input));
+ for (const input of [
+  {kind:'notify',text:'@EXAMPLE_AGENT_B_BOT merely mentioned'},
+  {kind:'reply',requestId:'unknown',text:'@example_agent_b_bot tagged reply'},
+  {kind:'request',recipients:['@unknown_agent_bot'],text:'@example_agent_b_bot undeclared'},
+ ]) await assert.rejects(workSend(agents.a,JSON.stringify(input),input),/requires kind request with @example_agent_b_bot in recipients/);
  assert.equal(agents.a.api.sent.length,before);
- const result=await workSend(agents.a,'room-only',{kind:'notify',text:'@example_agent_b_bot merely mentioned'});
+ const result=await workSend(agents.a,'room-only',{kind:'notify',text:'Room update'});
  assert.equal(result.details.kind,'notify');assert.equal(agents.b.prompts.length,0);
  assert.equal(agents.a.journal.records.some(r=>r.type==='group_wake'),false);
 });
@@ -1086,7 +1096,7 @@ test('report, review, correction and acceptance finish a private task without ac
  const {agents,shared}=await twoAgents(t);await verified(agents);await agents.a.batch([ownerPrivate('a',907,'Review and accept the corrected report')]);await waitFor(()=>agents.a.prompts.length===1);await agents.a.startTurn();
  const report=await workSend(agents.a,'review-report',{kind:'request',recipients:['@example_agent_b_bot'],text:'Submit the report'});await agents.a.finishTurn('');await waitFor(()=>agents.b.prompts.length===1);await agents.b.runTurn('Initial report');await waitFor(()=>agents.a.prompts.length===2);await agents.a.startTurn();
  const correction=await workSend(agents.a,'review-correction',{kind:'request',recipients:['@example_agent_b_bot'],text:'Correct the stated total'});assert.equal(correction.details.chainId,report.details.chainId);assert.notEqual(correction.details.requestId,report.details.requestId);await agents.a.finishTurn('');await waitFor(()=>agents.b.prompts.length===2);await agents.b.runTurn('Corrected report');await waitFor(()=>agents.a.prompts.length===3);await agents.a.startTurn();
- await workSend(agents.a,'review-accepted',{kind:'notify',text:'Correction accepted. @example_agent_b_bot'});await agents.a.finishTurn('Reviewed and accepted.');assert.equal(agents.a.privateSends.at(-1)?.replyTo,907);
+ await workSend(agents.a,'review-accepted',{kind:'notify',text:'Correction accepted.'});await agents.a.finishTurn('Reviewed and accepted.');assert.equal(agents.a.privateSends.at(-1)?.replyTo,907);
  assert.deepEqual((await shared.timeline({chatId:GROUP,limit:20})).map(m=>m.work?.kind),['request','reply','request','reply','notify']);assert.equal(agents.b.prompts.length,2);
 });
 

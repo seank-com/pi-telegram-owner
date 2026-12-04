@@ -70,6 +70,19 @@ export function selectorCommand(update: TelegramUpdate, owner: number, chat: num
 	return text === "/model" ? "model" : text === "/thinking" ? "thinking" : undefined;
 }
 
+const QUEUE_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+/** Selectable provider/model IDs and the thinking levels a queue request can name. Undefined when the host catalog is unavailable. */
+export function selectableCatalog(ctx: ExtensionContext): Array<{ id: string; thinking: string[] }> | undefined {
+	if (!Array.isArray(ctx.scopedModels) || typeof ctx.modelRegistry?.getAvailable !== "function") return undefined;
+	const available = ctx.modelRegistry.getAvailable();
+	if (!Array.isArray(available)) return undefined;
+	const scope = new Set(ctx.scopedModels.map(({ model }) => key(model)));
+	return [...new Map(available.filter((model) => scope.size === 0 || scope.has(key(model))).map((model) => [key(model), model])).values()]
+		.sort((a, b) => key(a).localeCompare(key(b)))
+		.map((model) => ({ id: `${model.provider}/${model.id}`, thinking: getSupportedThinkingLevels(model).filter((level) => QUEUE_THINKING_LEVELS.has(level)) }));
+}
+
 /** Uses only the public 0.87.1 extension/registry and pi-ai model-capability interfaces. */
 export function selectorSnapshot(pi: ExtensionAPI, ctx: ExtensionContext, epoch: number): Snapshot {
 	if (!Array.isArray(ctx.scopedModels) || typeof ctx.modelRegistry?.getAvailable !== "function" ||

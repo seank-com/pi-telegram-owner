@@ -5,6 +5,7 @@ import { MemoryJournal, recover, type TelegramUpdate } from "../src/core.ts";
 import { createTelegramOwnerExtension } from "../src/index.ts";
 import { TelegramApiClient } from "../src/runtime.ts";
 import { telegramOwnerMenuCommands, telegramOwnerHelpText } from "../src/commands.ts";
+import { longText } from "./split-fixture.ts";
 
 const model = (id: string, reasoning = true): any => ({ id, provider: "fixture", name: `Model ${id}`, api: "openai-completions", baseUrl: "https://private.invalid/secret-routing", reasoning,
 	input: ["text"], contextWindow: 8192, maxTokens: 1024, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, thinkingLevelMap: { minimal: null, xhigh: "xhigh", max: null } });
@@ -202,7 +203,7 @@ test("advertised selectors stay argument-free and private-owner only", async () 
 		assert.equal(await f.selectors.handle(update), false);
 	}
 	assert.equal(f.reads, 0); assert.equal(f.journal.records.length, 0);
-	assert.deepEqual(telegramOwnerMenuCommands().map(c => c.command), ["help", "status", "stop", "compact", "new", "save", "model", "thinking"]);
+	assert.deepEqual(telegramOwnerMenuCommands().map(c => c.command), ["help", "status", "stop", "compact", "new", "reload", "save", "model", "thinking"]);
 	assert.ok(telegramOwnerHelpText().includes("/model - Choose the active model."));
 	assert.ok(telegramOwnerHelpText().includes("/thinking - Choose the thinking level."));
 });
@@ -419,7 +420,7 @@ for (const work of ["command", "inbound", "quiet", "reply", "compact", "new", "h
 				await h.poll([command(2, work === "command" ? "/help" : "queued inbound"), callback(3, token)]);
 			} else {
 				if (work === "host-queued") h.ctx.hasPendingMessages = () => true;
-				else await h.poll([command(2, work === "quiet" ? "collecting inbound" : work === "reply" ? "/help" : `/${work}`)]);
+				else await h.poll([command(2, work === "quiet" ? longText("collecting inbound") : work === "reply" ? "/help" : `/${work}`)]);
 				if (work === "quiet") assert.equal(h.turns.length, 0, "quiet collection has not dispatched");
 				if (work === "reply") assert.equal(recover(h.journal.records).repliesToRetry.length, 1);
 				if (work === "compact" || work === "new") assert.equal(recover(h.journal.records).uncertainCommands.length, 1);

@@ -123,7 +123,8 @@ curl -s -X POST http://127.0.0.1:7351/queue -H 'Content-Type: application/json' 
 logical request so retries do not queue duplicates. `GET /status` returns
 `state` (`idle` or `busy`), `queue` (`owner` and `peer` counts) and `group`
 (`unconfigured`, `verifying`, `verified` or `unverified`). It also includes
-`ownerActivity.lastOwnerMessageAt` and `ownerActivity.lastAgentMessageAt`.
+`ownerActivity.lastOwnerMessageAt` and `ownerActivity.lastAgentMessageAt`, plus
+`model` (the live `provider/model` string, or `null` when unavailable or during a session transition).
 Which messages those fields count, what null means, and the absence of an
 active flag or recency window are defined under [Queue endpoint](design.md#queue-endpoint).
 The endpoint never listens on other interfaces. A
@@ -310,7 +311,7 @@ so the hook cannot prevent that earlier abort. Avoid manual Pi compaction while
 accepted Telegram work is active; this remains a host limitation.
 
 The private-chat command menu and `/help` advertise `/model` and `/thinking`
-alongside `/help`, `/status`, `/stop`, `/compact`, `/new` and `/save`. They can also be typed
+alongside `/help`, `/status`, `/stop`, `/compact`, `/new`, `/reload` and `/save`. They can also be typed
 directly. Startup reconciliation and the menu CLI publish the same command list;
 menu visibility does not change selector ownership or idle-admission checks.
 
@@ -462,3 +463,5 @@ check exercises installed native helpers, both CLIs and real Pi loading in
 disposable homes/profiles. Separate composition uses explicit DATASTORE_TARBALL
 and OBSERVABILITY_TARBALL with npm run test:integration. Select the existing patched
 host with PI_CODING_AGENT_PACKAGE; no live host installation is changed.
+
+`inboundQuietWindowMs` configures the group quiet window (default 4,000 ms). Private text collection is fixed: a part over 1,984 code points waits 3,000 ms from admission; a shorter or equal part dispatches immediately or seals a matching Desktop split.

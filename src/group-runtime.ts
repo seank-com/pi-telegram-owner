@@ -891,6 +891,12 @@ export class GroupRuntime {
 	async sendWork(sendId:string,value:unknown):Promise<{kind:GroupSendInput['kind'];messageId:number;requestId?:string;chainId?:string;disposition?:string}>{
 		const input=parseGroupSend(value);
 		const present=new Set(mentionedAccounts(input.text));
+		const declared = new Set(input.kind === 'request' ? input.recipients.map(account => account.toLowerCase()) : []);
+		for (const account of present) {
+			if (this.agentByAccount(account) && !declared.has(`@${account}`)) {
+				throw new Error(`Mentioning @${account} requires kind request with @${account} in recipients; otherwise remove the mention.`);
+			}
+		}
 		const missing=input.kind==='request'?(input.recipients??[]).filter(account=>!present.has(account.slice(1).toLowerCase())):[];
 		const text=missing.length?`${missing.join(' ')}\n\n${input.text}`:input.text,replyToMessageId=input.replyToMessageId;
 		const active=this.options.bridge()?.activeJob;

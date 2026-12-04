@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+	IdleAdmissionRefused,
 	MemoryJournal,
 	renderWorkItemPrompt,
 	ReplyDestinationUnavailableError,
@@ -52,24 +53,76 @@ test("the envelope names channel, sender, authority, audience and reply destinat
 	assert.match(renderWorkItemPrompt({ ...automation("Remind the owner.", { kind: "none" }), itemId: "y", timestamp: "" }), /^Channel: queue endpoint\nFrom: nightly-calendar \(owner authority\)\nTask:[^\n]+\nYour final reply goes to nowhere; this turn sends no reply\.\n\nRemind the owner\.$/);
 });
 
-test("owner-authority work runs before peer work, first in first out within each tier", async () => {
+const ownerGroup = (text: string, messageId: number): Omit<WorkItem, "itemId" | "timestamp"> => ({
+	channel: "group", authority: "owner", sender: "the owner", text,
+	reply: { kind: "group", chatId: GROUP, messageId },
+});
+
+test("private owner work runs before sisters, and local automation runs last, first in first out within each order", async () => {
 	const bridge = new TelegramOwnerBridge(new MemoryJournal(), OWNER, CHAT, { inboundQuietWindowMs: 0 });
 	await bridge.initialize();
 	const peerOne = await bridge.admitItem(peerRequest("peer one", 1));
 	await bridge.ingestBatch([ownerText(10, "private one")]);
 	const peerTwo = await bridge.admitItem(peerRequest("peer two", 2));
-	const owned = await bridge.admitItem(automation("automation", { kind: "private" }));
+	const later = await bridge.admitItem(automation("later", { kind: "private" }));
+	const earlier = await bridge.admitItem(automation("earlier", { kind: "none" }));
+	await bridge.admitItem(ownerGroup("group owner", 8));
 	await bridge.ingestBatch([ownerText(11, "private two")]);
-	assert.deepEqual(bridge.queueDepthByTier, { owner: 3, peer: 2 });
+	assert.deepEqual(bridge.queueDepthByTier, { owner: 5, peer: 2 });
 
 	const order: string[] = [];
-	for (let index = 0; index < 5; index++) {
+	for (let index = 0; index < 7; index++) {
 		const prompt = await runTurn(bridge, `answer ${index}`);
 		order.push(prompt.split("\n").at(-1)!);
 		await bridge.settle(async () => "1", () => async () => "2");
 	}
-	assert.deepEqual(order, ["private one", "automation", "private two", "peer one", "peer two"]);
-	assert.ok(peerOne.item.itemId && peerTwo.item.itemId && owned.item.itemId);
+	assert.deepEqual(order, ["private one", "private two", "group owner", "peer one", "peer two", "later", "earlier"]);
+	assert.ok(peerOne.item.itemId && peerTwo.item.itemId && later.item.itemId && earlier.item.itemId);
+});
+
+test("idle-only local work refuses when work is pending and skips quietly if higher work arrives first", async () => {
+	const journal = new MemoryJournal();
+	const bridge = new TelegramOwnerBridge(journal, OWNER, CHAT, { inboundQuietWindowMs: 0 });
+	await bridge.initialize();
+	await bridge.admitItem(peerRequest("already waiting", 3));
+	await assert.rejects(bridge.admitItem({ ...automation("too late", { kind: "private" }), admission: "idle" }), IdleAdmissionRefused);
+	assert.equal(journal.records.filter((record) => record.type === "work_item").length, 1);
+
+	const idleJournal = new MemoryJournal();
+	const idle = new TelegramOwnerBridge(idleJournal, OWNER, CHAT, { inboundQuietWindowMs: 0 });
+	await idle.initialize();
+	const admitted = await idle.admitItem({ ...automation("only if still idle", { kind: "private" }, "idle-1"), admission: "idle" });
+	await idle.ingestBatch([ownerText(12, "private arrived")]);
+	const sends: string[] = [];
+	await idle.dispatchNext("session", (text) => { sends.push(text); });
+	assert.equal(sends.length, 1);
+	assert.match(sends[0]!, /private arrived/);
+	assert.equal(idle.journalRecords.some((record) => record.type === "work_skipped" && record.jobId === admitted.item.itemId), true);
+	assert.equal(idle.journalRecords.some((record) => record.type === "reply_ready" && record.jobId === admitted.item.itemId), false);
+
+	const recovered = new TelegramOwnerBridge(idleJournal, OWNER, CHAT, { inboundQuietWindowMs: 0 });
+	const state = await recovered.initialize();
+	assert.equal(state.queued.some((job) => job.jobId === admitted.item.itemId), false);
+	assert.equal(state.uncertain.length, 1);
+	assert.equal((await recovered.admitItem({ ...automation("again", { kind: "none" }, "idle-1"), admission: "idle" })).duplicate, true);
+});
+
+test("private collection skips idle work and holds lower tiers until the owner batch is ready", async () => {
+	let now = 1_700_000_000_000;
+	const bridge = new TelegramOwnerBridge(new MemoryJournal(), OWNER, CHAT, { now: () => now });
+	await bridge.initialize();
+	const idle = await bridge.admitItem({ ...automation("idle instruction", { kind: "none" }), admission: "idle" });
+	await bridge.ingestBatch([ownerText(12, "x".repeat(2000))]);
+	await bridge.admitItem(peerRequest("peer waiting", 3));
+	assert.notEqual(bridge.nextBatchReadyDelayMs, undefined);
+	const sends: string[] = [];
+	assert.equal(await bridge.dispatchNext("session", text => { sends.push(text); }), undefined);
+	assert.deepEqual(sends, []);
+	assert.ok(bridge.journalRecords.some(record => record.type === "work_skipped" && record.jobId === idle.item.itemId));
+	now += bridge.nextBatchReadyDelayMs!;
+	await bridge.dispatchNext("session", text => { sends.push(text); });
+	assert.equal(sends.length, 1);
+	assert.match(sends[0]!, /x{2000}/);
 });
 
 test("item markers are distinct from private markers and carry the envelope", async () => {
@@ -110,7 +163,7 @@ test("replies go to the private chat without an anchor, to the group, or nowhere
 	const groupSends: Array<[string, number | undefined]> = [];
 	const send = async (text: string, replyTo?: number) => { privateSends.push([text, replyTo]); return "500"; };
 	const route = () => async (text: string, replyTo?: number) => { groupSends.push([text, replyTo]); return "600"; };
-	for (const answer of ["for owner", "for nobody", "for peer"]) {
+	for (const answer of ["for peer", "for owner", "for nobody"]) {
 		await runTurn(bridge, answer);
 		await bridge.settle(send, route);
 	}

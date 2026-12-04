@@ -13,6 +13,7 @@ export interface QueueEndpointHandlers {
 	queue(body: unknown): Promise<EndpointResponse>;
 	coordinate(body: unknown): Promise<EndpointResponse>;
 	status(): Promise<EndpointResponse>;
+	models?(): Promise<EndpointResponse>;
 }
 
 export interface QueueEndpoint {
@@ -26,6 +27,9 @@ export interface QueueInstruction {
 	reply: "private" | "group" | "none";
 	source: string;
 	id?: string;
+	admission?: "queue" | "idle";
+	model?: string;
+	thinking?: string;
 }
 
 export interface GroupMessageWakeUp {
@@ -37,7 +41,8 @@ export type QueueRequest = QueueInstruction | GroupMessageWakeUp;
 
 export const DEFAULT_INSTRUCTION_SOURCE = "local automation";
 
-const INSTRUCTION_KEYS = new Set(["kind", "text", "reply", "source", "id"]);
+const INSTRUCTION_KEYS = new Set(["kind", "text", "reply", "source", "id", "admission", "model", "thinking"]);
+const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
 /** Validates a POST /queue body, rejecting unknown fields so caller typos are visible. */
 export function parseQueueRequest(body: unknown): { ok: true; value: QueueRequest } | { ok: false; error: string } {
@@ -55,6 +60,9 @@ export function parseQueueRequest(body: unknown): { ok: true; value: QueueReques
 	if (value.reply !== "private" && value.reply !== "group" && value.reply !== "none") return { ok: false, error: "reply must be \"private\", \"group\" or \"none\"" };
 	if (value.source !== undefined && (typeof value.source !== "string" || !value.source.trim())) return { ok: false, error: "source must be a non-empty string when given" };
 	if (value.id !== undefined && (typeof value.id !== "string" || !value.id.trim())) return { ok: false, error: "id must be a non-empty string when given" };
+	if (value.admission !== undefined && value.admission !== "queue" && value.admission !== "idle") return { ok: false, error: "admission must be \"queue\" or \"idle\" when given" };
+	if (value.model !== undefined && (typeof value.model !== "string" || !/^[^/\s]+\/[^\s]+$/.test(value.model))) return { ok: false, error: "model must be provider/model when given" };
+	if (value.thinking !== undefined && (typeof value.thinking !== "string" || !THINKING_LEVELS.has(value.thinking))) return { ok: false, error: "thinking must be a known level when given" };
 	return {
 		ok: true,
 		value: {
@@ -63,6 +71,9 @@ export function parseQueueRequest(body: unknown): { ok: true; value: QueueReques
 			reply: value.reply,
 			source: typeof value.source === "string" ? value.source.trim() : DEFAULT_INSTRUCTION_SOURCE,
 			...(typeof value.id === "string" ? { id: value.id } : {}),
+			...(value.admission === "queue" || value.admission === "idle" ? { admission: value.admission } : {}),
+			...(typeof value.model === "string" ? { model: value.model } : {}),
+			...(typeof value.thinking === "string" ? { thinking: value.thinking } : {}),
 		},
 	};
 }
@@ -85,7 +96,11 @@ async function route(request: IncomingMessage, handlers: QueueEndpointHandlers):
 		if (request.method !== "GET") return { status: 405, body: { error: "Use GET /status" } };
 		return handlers.status();
 	}
-	if (path !== "/queue" && path !== "/coordinate") return { status: 404, body: { error: "Unknown path; use POST /queue, POST /coordinate or GET /status" } };
+	if (path === "/models") {
+		if (request.method !== "GET") return { status: 405, body: { error: "Use GET /models" } };
+		return handlers.models?.() ?? { status: 503, body: { error: "Model catalog is unavailable" } };
+	}
+	if (path !== "/queue" && path !== "/coordinate") return { status: 404, body: { error: "Unknown path; use POST /queue, POST /coordinate, GET /status or GET /models" } };
 	if (request.method !== "POST") return { status: 405, body: { error: `Use POST ${path}` } };
 	let body: unknown;
 	try {

@@ -1,4 +1,4 @@
-import { LocalSelectors, type SelectorTransport } from "./selectors.ts";
+import { LocalSelectors, selectableCatalog, type SelectorTransport } from "./selectors.ts";
 import { saveProjectPreferences } from "./preferences.ts";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
@@ -26,11 +26,14 @@ import {
 	replyContextLine,
 	type ArchivedTelegramAttachment,
 	type ResolvedArchivedImage,
+	IdleAdmissionRefused,
 	TelegramOwnerBridge,
 	type TelegramImageRef,
 	type TelegramUpdate,
 } from "./core.ts";
 import { parseQueueRequest, postToPeer, QUEUE_ENDPOINT_HOST, startQueueEndpoint, type QueueEndpoint, type QueueEndpointHandlers } from "./endpoint.ts";
+import { readSavedSelection } from "./preferences.ts";
+import { applySavedSelection, savedSelectionForJob } from "./selection.ts";
 import { GroupSendParameters } from './work.ts';
 import { GroupJournal, type GroupJournalOptions } from "./group-journal.ts";
 import { GroupRuntime, type GroupRuntimeOptions, type GroupTelegramApi } from "./group-runtime.ts";
@@ -178,7 +181,6 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		let markdownWorker: Promise<void> | undefined;
 		let workPending = false;
 		let workScheduled = false;
-		const touchedFeedbackBatches = new Set<string>();
 		let quietTimer: ReturnType<typeof setTimeout> | undefined;
 		let projectionRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 		let projectionRefreshPending = false;
@@ -200,10 +202,12 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		let lastGroupError: string | undefined;
 		let compacting = false;
 		let switching = false;
+		let restoreSelection: (() => Promise<void>) | undefined;
 		const COMPACTING_TEXT = "Compacting";
 		const commandReceipt = {
 			compact: "Compaction requested...",
 			new: "Starting new session...",
+			reload: "Reloading...",
 		} as const;
 		let phaseController = new AbortController();
 		type PhaseNotice = { id: string; jobId: string; commandOwned: boolean; text: string; requestedText: string; suffix?: string; clock: TelegramStepClock; controller: AbortController };
@@ -250,7 +254,6 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		const transportFor = (item: WorkItem | undefined): ChatTransport | undefined => {
 			const deps = runtimeDependencies;
 			if (!deps) return undefined;
-			if (item?.reply.kind === "none") return undefined;
 			if (!deps.sendActivity && !deps.editActivity && !deps.deleteActivity) return undefined;
 			const missing = (operation: string) => async (): Promise<never> => { throw new Error(`Telegram activity ${operation} is not configured`); };
 			return {
@@ -264,7 +267,10 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		const anchorOf = (job: Job): number | undefined => job.item
 			? (job.item.reply.kind === 'private' ? job.item.reply.messageId : undefined)
 			: (job.messageId > 0 ? job.messageId : undefined);
-		const activityContext = (item: WorkItem | undefined): string | undefined => replyContextLine(item) ?? (item?.reply.kind === 'group' ? 'Group chat' : undefined);
+		const activityContext = (item: WorkItem | undefined): string | undefined => {
+			if (item?.channel === "endpoint") return item.sender.replace(/[\r\n]+/g, " ").trim() || undefined;
+			return replyContextLine(item) ?? (item?.reply.kind === "group" ? "Group chat" : undefined);
+		};
 		const routeItemReply = (item: WorkItem) => (item.reply.kind === "group" ? groupRuntime?.transport.sendReply : undefined);
 
 		const serialized = <T>(work: () => Promise<T>): Promise<T> => {
@@ -419,9 +425,11 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		const postQueuedNotices = async (): Promise<void> => {
 			if (!bridge || connection.phase === "stopping") return;
 			for (const [position, job] of bridge.queuedJobs.entries()) {
+				if (job.item?.admission === "idle" || job.item?.reply.kind === "none") continue;
 				if (job.jobId !== bridge.activeJob?.jobId) feedbackMessages.get(job.jobId)?.update(queuedNoticeText(agentLabel, position));
 			}
 			for (const { job, position } of bridge.jobsAwaitingQueuedNotice()) {
+				if (job.item?.reply.kind === "none") continue;
 				const text = queuedNoticeText(agentLabel, position);
 				feedbackFor(job, text)?.update(text);
 			}
@@ -441,12 +449,14 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 			await syncMediaEvents();
 		};
 
-		const rearmPendingBatches = async (): Promise<void> => {
-			if (touchedFeedbackBatches.size) await bridge?.rearmQuietDeadline([...touchedFeedbackBatches]);
-		};
-
+		const selectionControl = (ctx: ExtensionContext) => ({
+			find: (provider: string, id: string) => ctx.modelRegistry?.find(provider, id),
+			current: () => ctx.model,
+			thinking: () => pi.getThinkingLevel?.(),
+			setModel: (model: { provider: string; id: string }) => pi.setModel?.(model as never) ?? Promise.resolve(false),
+			setThinkingLevel: (level: string) => { pi.setThinkingLevel?.(level as never); },
+		});
 		const dispatchIfIdle = async (ctx: ExtensionContext): Promise<void> => {
-			await rearmPendingBatches();
 			if (!bridge || bridge.pendingReplyCount > 0 || compacting || switching || !ctx.isIdle()) return;
 			await bridge.dispatchNext(
 				ctx.sessionManager.getSessionId(),
@@ -471,7 +481,22 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 					return images;
 				},
 				(job) => job.item?.reply.kind !== "group" || Boolean(groupRuntime?.verified),
-			);
+				async (job) => {
+					if (job.item?.channel !== "endpoint" && job.item?.followUp !== true) return "send";
+					const saved = await readSavedSelection(ctx.cwd, CONFIG_DIR_NAME).catch(() => null);
+					const choice = savedSelectionForJob(job, saved);
+					if (choice === "chat") return "send";
+					if (choice === "fail") return "fail";
+					const applied = await applySavedSelection(choice, selectionControl(ctx));
+					if (!applied.ok) return "fail";
+					restoreSelection = applied.restore;
+					return "send";
+				},
+			).catch(async (error) => {
+				await restoreSelection?.();
+				restoreSelection = undefined;
+				throw error;
+			});
 			updateStatus();
 		};
 
@@ -480,7 +505,7 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 			quietTimer = undefined;
 			const delay = bridge?.nextBatchReadyDelayMs;
 			if (delay === undefined) return;
-			quietTimer = setTimeout(() => { quietTimer = undefined; void serialized(async () => { await rearmPendingBatches(); await bridge?.sealReadyBatches(); await dispatchIfIdle(ctx); await postQueuedNotices(); scheduleQuietDispatch(ctx); }); }, delay);
+			quietTimer = setTimeout(() => { quietTimer = undefined; void serialized(async () => { await bridge?.sealReadyBatches(); await dispatchIfIdle(ctx); await postQueuedNotices(); scheduleQuietDispatch(ctx); }); }, delay);
 			quietTimer.unref?.();
 		};
 
@@ -567,18 +592,14 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 				while (workPending && generation === ownGeneration && connection.phase !== "stopping") {
 					const owner = bridge;
 					workPending = false;
-					const touched = [...touchedFeedbackBatches];
-					touchedFeedbackBatches.clear();
 					await processPendingCommands(ctx);
 					if (generation !== ownGeneration || bridge !== owner) break;
 					await capturePendingInboundMedia();
 					if (generation !== ownGeneration || bridge !== owner) break;
 					await retryPendingReplies();
 					if (generation !== ownGeneration || bridge !== owner) break;
-					await bridge?.rearmQuietDeadline(touched);
 					await dispatchIfIdle(ctx);
 					await postQueuedNotices();
-					await bridge?.rearmQuietDeadline(touched);
 					scheduleQuietDispatch(ctx);
 				}
 			}).catch((error) => { if (generation === ownGeneration && connection.phase !== "stopping") noteError(error); }).finally(() => {
@@ -778,6 +799,30 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 					}
 					return "continue";
 				}
+				case "reload": {
+					if (!ctx.isIdle() || compacting || switching) {
+						await completeCommand(job, `${agentLabel} is busy; /reload was not started.`);
+						return "continue";
+					}
+					switching = true;
+					updateStatus();
+					const reloadOwned = generation;
+					await showPhase(job.jobId, commandReceipt.reload, true);
+					if (!phaseStillOwned(reloadOwned)) {
+						switching = false;
+						return "continue";
+					}
+					try {
+						await Promise.resolve(pi.sendUserMessage(`/telegram-reload ${job.jobId}`, { expandPromptTemplates: true }));
+						return "switching";
+					} catch (error) {
+						switching = false;
+						await bridge.interruptCommand(job, "Reload command dispatch failed", `/reload failed: ${sanitizeError(error)}`);
+						await clearPhase();
+						await retryPendingReplies();
+						return "continue";
+					}
+				}
 				case "new":
 					if (!ctx.isIdle() || compacting || switching) {
 						await completeCommand(job, `${agentLabel} is busy; /new was not started.`);
@@ -816,7 +861,9 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		const recoverUncertainCommands = async (reason: string, ctx: ExtensionContext): Promise<void> => {
 			if (!bridge) return;
 			for (const job of bridge.uncertainCommands) {
-				if (job.command === "new" && reason === "new") {
+				if (job.command === "reload" && reason === "reload") {
+					await bridge.completeCommand(job, `Reloaded extensions, skills, prompts, themes, and context files.\nSession: ${ctx.sessionManager.getSessionId()}\n${contextText(ctx)}`);
+				} else if (job.command === "new" && reason === "new") {
 					await bridge.completeCommand(job, `Started a new session.\nSession: ${ctx.sessionManager.getSessionId()}\n${contextText(ctx)}`);
 					// Queued group and endpoint work ends visibly; a requesting agent is woken by the notice.
 					await bridge.interruptQueuedItems("Owner started a new session", `Not handled: the owner reset ${agentLabel}'s session.`);
@@ -866,21 +913,44 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 				if (!group && (request.kind === "group-message" || request.reply === "group")) return { status: 409, body: { error: "The group chat is not configured" } };
 				if (request.kind === "group-message") return group!.acceptWakeUp(request.messageId);
 				const reply = request.reply === "group" ? { kind: "group" as const, chatId: group!.config.chatId } : { kind: request.reply };
-				const admitted = await serialized(async () => (generation === ownGeneration && bridge ? admitAndDispatch({ channel: "endpoint", authority: "owner", sender: request.source, text: request.text, reply, ...(request.id ? { idempotencyKey: request.id } : {}) }) : undefined));
-				if (!admitted) return { status: 503, body: { error: "The agent's Telegram transport is not running" } };
-				return { status: 202, body: { itemId: admitted.item.itemId, duplicate: admitted.duplicate } };
+				try {
+					const admitted = await serialized(async () => (generation === ownGeneration && bridge ? admitAndDispatch({ channel: "endpoint", authority: "owner", sender: request.source, text: request.text, reply, ...(request.admission ? { admission: request.admission } : {}), ...(request.model ? { model: request.model } : {}), ...(request.thinking ? { thinking: request.thinking } : {}), ...(request.id ? { idempotencyKey: request.id } : {}) }) : undefined));
+					if (!admitted) return { status: 503, body: { error: "The agent's Telegram transport is not running" } };
+					return { status: 202, body: { itemId: admitted.item.itemId, duplicate: admitted.duplicate } };
+				} catch (error) {
+					if (error instanceof IdleAdmissionRefused) return { status: 409, body: { error: error.message, reason: "idle" } };
+					throw error;
+				}
 			},
 			coordinate: async (body) => (groupRuntime ? groupRuntime.acceptCoordination(body) : { status: 409, body: { error: "The group chat is not configured" } }),
-			status: async () => ({
+			models: async () => {
+				if (generation !== ownGeneration || switching || hostTransition || !currentContext) return { status: 503, body: { error: "Model catalog is unavailable" } };
+				try {
+					const models = selectableCatalog(currentContext);
+					if (models) return { status: 200, body: { models } };
+				} catch { /* Do not expose provider errors in the catalog response. */ }
+				return { status: 503, body: { error: "Model catalog is unavailable" } };
+			},
+			status: async () => {
+				const saved = await readSavedSelection(currentContext?.cwd ?? "", CONFIG_DIR_NAME).catch(() => null);
+				return {
 				status: 200,
 				body: {
 					state: isBusy() ? "busy" : "idle",
+					model: (() => {
+						const model = generation === ownGeneration && !switching && !hostTransition ? currentContext?.model : undefined;
+						return model ? `${model.provider}/${model.id}` : null;
+					})(),
+					thinking: generation === ownGeneration && !switching && !hostTransition ? pi.getThinkingLevel?.() ?? null : null,
+					savedDefaultModel: saved ? `${saved.provider}/${saved.model}` : null,
+					savedDefaultThinking: saved?.thinking ?? null,
 					queue: bridge?.queueDepthByTier ?? { owner: 0, peer: 0 },
 					group: groupRuntime ? groupRuntime.state.state : "unconfigured",
 					tasks: bridge?.taskStatus ?? [],
 					ownerActivity: bridge?.ownerActivity ?? { lastOwnerMessageAt: null, lastAgentMessageAt: null },
 				},
-			}),
+			};
+			},
 		});
 
 		let groupRefreshTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1058,7 +1128,11 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		pi.registerTool({
 			name: GROUP_SEND_TOOL,
 			label: "Send to group chat",
-			description: "Post explicit Request, Reply or Notify work in the shared group. Requests require configured @username recipients, automatically prepend any missing recipient @mentions to the body, and return requestId/chainId. Reply closes your recipient obligation for requestId; Notify creates no reply obligation. Threading and mentions in text do not route work. Only supplied text, recipient mentions and public work metadata are sent.",
+			get description() {
+				const peers = runtimeDependencies?.groupChat?.config.otherAgents ?? [];
+				const directory = peers.map(peer => `${peer.telegramName} (@${peer.telegramAccount})`).join(", ");
+				return (directory ? `Configured recipients: ${directory}. ` : "Recipient handles are listed in .pi/telegram-owner/config.json under groupChat.otherAgents. ") + "Post explicit Request, Reply or Notify work in the shared group. Requests require configured @username recipients, automatically prepend any missing recipient @mentions to the body, and return requestId/chainId. Reply closes your recipient obligation for requestId; Notify creates no reply obligation. Threading and mentions in text do not route work. Only supplied text, recipient mentions and public work metadata are sent.";
+			},
 			promptSnippet: "Send an explicit request, correlated reply or informational notification",
 			promptGuidelines: [
 				"Use kind request and explicit recipients to delegate work. End normally without text to wait; accepted child results resume only a recorded waiting task. Normal final text while dependencies remain is progress, not completion.",
@@ -1078,6 +1152,39 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		pi.on("model_select", () => { selectors?.invalidate(); });
 		pi.on("thinking_level_select", () => { selectors?.invalidate(); });
 		registerTelegramTimelineTool(pi, () => runtimeDependencies?.markdownProjector);
+
+		pi.registerTool({
+			name: "telegram_queue_followup",
+			label: "Queue follow-up",
+			description: "Queue a durable follow-up from this active turn. It joins the back of this turn's priority lane and inherits this turn's authority and reply destination, including no reply. Optional model is provider/model and optional thinking is a known level; omitted choices use the saved project default. Destination and authority cannot be chosen.",
+			promptSnippet: "Queue a follow-up that inherits this turn's audience",
+			promptGuidelines: [
+				"Use this only to continue your own active turn after it finishes. The follow-up does not complete or replace the current task.",
+				"Do not set a destination, authority, priority, or admission. The tool does not accept those overrides.",
+			],
+			parameters: {
+				type: "object",
+				properties: {
+					text: { type: "string", minLength: 1, description: "Follow-up instruction" },
+					model: { type: "string", description: "Optional provider/model; omitted uses the saved default" },
+					thinking: { type: "string", enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"], description: "Optional thinking level; omitted uses the saved default" },
+				},
+				required: ["text"],
+				additionalProperties: false,
+			} as any,
+			executionMode: "sequential",
+			execute: async (toolCallId, params, _signal, _onUpdate, ctx) => {
+				if (!bridge || bridge.status !== "running") throw new Error("telegram_queue_followup is only available during an active turn");
+				const request = params as { text?: string; model?: string; thinking?: string };
+				if (typeof request.text !== "string" || !request.text.trim()) throw new Error("text is required");
+				if (request.model !== undefined && !/^[^/\s]+\/[^\s]+$/.test(request.model)) throw new Error("model must be provider/model");
+				if (request.thinking !== undefined && !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(request.thinking)) throw new Error("thinking must be a known level");
+				const result = await bridge.queueFollowUp(toolCallId, { text: request.text, ...(request.model ? { model: request.model } : {}), ...(request.thinking ? { thinking: request.thinking } : {}) });
+				await dispatchIfIdle(ctx);
+				await postQueuedNotices();
+				return { content: [{ type: "text", text: result.duplicate ? `Follow-up already queued (${result.item.itemId}).` : `Queued follow-up ${result.item.itemId}. It runs after this turn.` }], details: { itemId: result.item.itemId, duplicate: result.duplicate } };
+			},
+		});
 
 		pi.registerTool({
 			name: "telegram_send_photo",
@@ -1114,6 +1221,16 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 				await syncMediaEvents();
 				await reconcileMarkdown(ctx);
 				return { content: [{ type: "text", text: `Photo sent to the verified owner (message ${messageId}).` }], details: {} };
+			},
+		});
+
+		pi.registerCommand("telegram-reload", {
+			handler: async (args, commandCtx) => {
+				const jobId = args.trim();
+				if (!bridge?.uncertainCommands.some((candidate) => candidate.command === "reload" && candidate.jobId === jobId)) return;
+				// Reload is terminal for this handler. The new runtime reports the result.
+				await commandCtx.reload();
+				return;
 			},
 		});
 
@@ -1165,7 +1282,6 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 			updateRecall();
 			generation += 1;
 			workPending = false;
-			touchedFeedbackBatches.clear();
 			phaseNotice?.clock.stop();
 			phaseController.abort(new Error("Telegram owner session replaced"));
 			phaseController = new AbortController();
@@ -1269,16 +1385,13 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 					const owner = bridge;
 					const state = await owner.ingestBatch(updates, (update) => localSelectors.handle(update, true), (job) => {
 						if (generation === ownGeneration && bridge === owner) {
-							if (job.batchId) touchedFeedbackBatches.add(job.batchId);
 							startReceiptFeedback(job, ctx);
 						}
 					});
 					if (generation !== ownGeneration || bridge !== owner) return state.cursor;
 					groupRuntime?.notifyUpdates();
 					groupRuntime?.notifyIdle();
-					await owner.rearmQuietDeadline(state.touchedBatchIds);
 					if (generation !== ownGeneration || bridge !== owner) return state.cursor;
-					for (const id of state.touchedBatchIds) touchedFeedbackBatches.add(id);
 					if (state.acceptedModelInput || state.pendingCommands.length || state.repliesToRetry.length || state.queued.length) scheduleWork(ctx);
 					else if (updates.length === 0) queueMarkdown(ctx);
 					return state.cursor;
@@ -1375,6 +1488,8 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 					}
 				}
 				await typingStopped;
+				await restoreSelection?.();
+				restoreSelection = undefined;
 				await retryPendingReplies();
 				await dispatchIfIdle(ctx);
 				await postQueuedNotices();
@@ -1417,7 +1532,6 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 			pi.setActiveTools?.((pi.getActiveTools?.() ?? []).filter(name => name !== "telegram_recall"));
 			generation += 1;
 			workPending = false;
-			touchedFeedbackBatches.clear();
 			selectors?.invalidate();
 			cancelSelectorAnswers();
 			if (quietTimer) clearTimeout(quietTimer);
@@ -1460,6 +1574,8 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 			runtimeDependencies = undefined;
 			if (close) await close().catch((error) => noteError(error));
 			ctx.ui.setStatus("telegram-owner", undefined);
+			await restoreSelection?.();
+			restoreSelection = undefined;
 			currentContext = undefined;
 		});
 	};

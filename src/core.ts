@@ -6,6 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { SelectorRecord } from "./selectors.ts";
 import { parseTelegramOwnerCommand, type TelegramOwnerCommandName } from "./commands.ts";
 import { createTelegramTransportPlan, MAX_TELEGRAM_CHUNKS, TELEGRAM_HTML_LIMIT, type TelegramTransportPlan } from "./format.ts";
+import { chooseSplitJoiner, desktopTrim, entitiesForText, joinSplitParts, mayHaveContinuation, SPLIT_JOINERS, telegramEntitiesToMarkdown, type TelegramText } from "./telegram-split.ts";
 
 export type UpdateDisposition = "accepted" | "unauthorized" | "unsupported" | "group" | "local";
 
@@ -196,6 +197,14 @@ export interface WorkItem {
 	context?: string[];
 	/** Caller-supplied key; repeating it returns the original item. */
 	idempotencyKey?: string;
+	/** Local instructions only. Omitted means queue-and-wait. */
+	admission?: "queue" | "idle";
+	/** Local instructions only. Explicit provider/model; omitted uses the saved default. */
+	model?: string;
+	/** Local instructions only. Explicit thinking level; omitted uses the saved default. */
+	thinking?: string;
+	/** Queued from the active turn. Keeps that turn's priority lane and audience. */
+	followUp?: true;
 	/** Images for the model, as paths relative to the group's shared root. */
 	images?: Array<{ path: string; mimeType: "image/jpeg" | "image/png" | "image/webp" }>;
 	timestamp: string;
@@ -269,7 +278,8 @@ export type JournalRecord =
 	| { type: "projection_deferred"; jobId: string; direction: "in" | "out"; code: string; timestamp: string }
 	| { type: "activity_started"; jobId: string; messageId: string; destination?: "private" | "group" }
 	| { type: "activity_cleared"; jobId: string; messageId: string; destination?: "private" | "group" }
-	| { type: "interrupted"; jobId: string; reason: string };
+	| { type: "interrupted"; jobId: string; reason: string }
+	| { type: "work_skipped"; jobId: string; reason: "higher-priority"; timestamp: string };
 
 export interface Job {
 	jobId: string;
@@ -287,7 +297,7 @@ export interface Job {
 	boundaries?: Array<{ start: number; end: number }>;
 	/** Present for non-private work; private jobs answer in the private chat. */
 	item?: WorkItem;
-	/** Owner-authority work runs before peer work. */
+	/** Status grouping. Dispatch order is dispatchRank, not this field. */
 	tier?: "owner" | "peer";
 	/** Admission order within the journal. */
 	order?: number;
@@ -359,7 +369,7 @@ export function privateOwnerActivity(records: readonly JournalRecord[], privateC
 export interface TelegramBridgeOptions {
 	/** Runtime-selected; false retains exact plain-v1 delivery. */
 	formattedDelivery?: boolean;
-	/** Same-date text segments are durably coalesced before dispatch. Default 4000ms. */
+	/** Group quiet window; zero in bridge fixtures disables private collection. */
 	inboundQuietWindowMs?: number;
 	/** The configured group chat, whose updates are kept for the group runtime. */
 	groupChatId?: number;
@@ -401,14 +411,63 @@ function validateWorkItem(record: Extract<JournalRecord, { type: "work_item" }>)
 	const reply = record.reply as Partial<{ kind: string; chatId: number; messageId: number }> | undefined;
 	const validMessageId = reply?.messageId === undefined || (Number.isSafeInteger(reply.messageId) && reply.messageId > 0);
 	const validReply = (reply?.kind === "private" && validMessageId) || reply?.kind === "none" || (reply?.kind === "group" && Number.isSafeInteger(reply.chatId) && (reply.messageId === undefined || (Number.isSafeInteger(reply.messageId) && reply.messageId > 0)) && validQuote((reply as { quote?: unknown }).quote));
+	if (record.admission !== undefined && (record.channel !== "endpoint" || (record.admission !== "queue" && record.admission !== "idle"))) throw new StateCorruptionError("Work item admission is invalid");
+	if (record.followUp !== undefined && record.followUp !== true) throw new StateCorruptionError("Work item follow-up is invalid");
+	const selectionItem = record.channel === "endpoint" || record.followUp === true;
+	if (record.model !== undefined && (!selectionItem || !/^[^/\s]+\/[^\s]+$/.test(record.model))) throw new StateCorruptionError("Work item model is invalid");
+	if (record.thinking !== undefined && (!selectionItem || !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(record.thinking))) throw new StateCorruptionError("Work item thinking is invalid");
 	if (record.schemaVersion !== 1 || !/^[0-9a-f-]{36}$/i.test(record.itemId) || !["group", "endpoint", "private"].includes(record.channel) || !["owner", "peer"].includes(record.authority) || typeof record.sender !== "string" || !record.sender || typeof record.text !== "string" || !record.text || !validReply || (record.context !== undefined && (!Array.isArray(record.context) || record.context.some((line) => typeof line !== "string"))) || (record.idempotencyKey !== undefined && (typeof record.idempotencyKey !== "string" || !record.idempotencyKey)) || (record.images !== undefined && (!Array.isArray(record.images) || record.images.some((image) => !/^_attachments\/[0-9a-f]{64}\.(jpg|png|webp)$/.test(image?.path) || !["image/jpeg", "image/png", "image/webp"].includes(image?.mimeType)))) || !Number.isFinite(new Date(record.timestamp).valueOf())) throw new StateCorruptionError("Work item record is invalid");
 }
 
 export class StateCorruptionError extends Error {}
 
+/** An idle-only local instruction was not queued because work was already active or pending. */
+export class IdleAdmissionRefused extends Error {
+	constructor() {
+		super("Idle-only instruction refused because work is already active or pending");
+	}
+}
+
+/** Pending dispatch order: private owner, then owner group, then sisters, then local automation. */
+export function dispatchRank(job: Job): number {
+	if (!job.item || job.item.channel === "private") return 0;
+	if (job.item.channel === "group" && job.item.authority === "owner") return 1;
+	if (job.item.authority === "peer") return 2;
+	return 3;
+}
+
 export const DEFAULT_INBOUND_QUIET_WINDOW_MS = 4_000;
+const PRIVATE_COLLECTION_MS = 3_000;
 export const MIN_INBOUND_QUIET_WINDOW_MS = 100;
 export const MAX_INBOUND_QUIET_WINDOW_MS = 5_000;
+
+type UpdateRecord = Extract<JournalRecord, { type: "update" }>;
+type BatchRecord = Extract<JournalRecord, { type: "inbound_batch" }>;
+
+/** The text and entities of an accepted private message, entities shifted to its trimmed text. */
+export function telegramTextOf(update: Pick<UpdateRecord, "text" | "rawText" | "entities">): TelegramText {
+	const text = update.text ?? "";
+	return { text, entities: entitiesForText(update.rawText ?? text, text, update.entities) };
+}
+
+/** The model-visible text of one accepted private message: Telegram formatting rendered as Markdown. */
+export function ownerPromptText(update: Pick<UpdateRecord, "text" | "rawText" | "entities" | "command">): string {
+	if (update.command || !update.text) return update.text ?? "";
+	return telegramEntitiesToMarkdown(telegramTextOf(update));
+}
+
+/** The model-visible text of a collected batch: parts joined as Desktop split them, with formatting rendered. */
+export function batchPromptText(batch: BatchRecord, members: ReadonlyArray<UpdateRecord | undefined>): string {
+	// The journaled segments are authoritative; a member contributes entities only for its exact segment.
+	const parts = batch.boundaries.map((boundary, index): TelegramText => {
+		const text = batch.text.slice(boundary.start, boundary.end);
+		const member = members[index];
+		return { text, entities: member?.text === text ? telegramTextOf(member).entities : [] };
+	});
+	if (parts.every((part) => !part.entities.length)) return batch.text;
+	const joiners = batch.boundaries.slice(1).map((boundary, index) => batch.text.slice(batch.boundaries[index]!.end, boundary.start));
+	return telegramEntitiesToMarkdown(joinSplitParts(parts, joiners));
+}
 
 function sha256(value: string): string {
 	return createHash("sha256").update(value, "utf8").digest("hex");
@@ -565,8 +624,9 @@ function validateBatch(record: Extract<JournalRecord, { type: "inbound_batch" }>
 	for (let index = 0; index < count; index++) {
 		const boundary = record.boundaries[index];
 		if (!boundary || boundary.start !== cursor || boundary.end < boundary.start || boundary.end > record.text.length || !/^[0-9a-f]{64}$/.test(record.segmentSha256[index]!) || sha256(record.text.slice(boundary.start, boundary.end)) !== record.segmentSha256[index]) throw new StateCorruptionError("Inbound batch segment provenance is invalid");
-		if (index + 1 < count && record.text.slice(boundary.end, boundary.end + 2) !== "\n\n") throw new StateCorruptionError("Inbound batch separator is invalid");
-		cursor = boundary.end + (index + 1 < count ? 2 : 0);
+		const separator = index + 1 < count ? record.text.slice(boundary.end, record.boundaries[index + 1]?.start ?? boundary.end) : "";
+		if (index + 1 < count && ((record.boundaries[index + 1]?.start ?? -1) < boundary.end || !(SPLIT_JOINERS as readonly string[]).includes(separator))) throw new StateCorruptionError("Inbound batch separator is invalid");
+		cursor = boundary.end + separator.length;
 	}
 	if (cursor !== record.text.length) throw new StateCorruptionError("Inbound batch boundaries are invalid");
 }
@@ -587,6 +647,7 @@ function activityKey(records: readonly JournalRecord[], record: { jobId: string;
 export function recover(records: JournalRecord[], now = Date.now()): Recovery {
 	validateTaskRecords(records);
 	const updates: Job[] = [];
+	const updateRecords = new Map<string, UpdateRecord>();
 	const capturedInboundJobs = new Set(records.filter((record): record is Extract<JournalRecord, { type: "media_captured" }> => record.type === "media_captured" && record.direction === "in").map((record) => record.jobId));
 	const requested = new Set<string>();
 	const dispatched = new Set<string>();
@@ -598,6 +659,7 @@ export function recover(records: JournalRecord[], now = Date.now()): Recovery {
 	const batches = new Map<string, Extract<JournalRecord, { type: "inbound_batch" }>>();
 	const items: Job[] = [];
 	const finished = new Set(records.filter(r => r.type === 'turn_finished').map(r => (r as Extract<TaskRecord,{type:'turn_finished'}>).jobId));
+	const skipped = new Set(records.filter((record): record is Extract<JournalRecord, { type: "work_skipped" }> => record.type === "work_skipped").map((record) => record.jobId));
 	let cursor: number | undefined;
 	for (const [order, record] of records.entries()) {
 		if (record.type === "work_item") {
@@ -608,6 +670,7 @@ export function recover(records: JournalRecord[], now = Date.now()): Recovery {
 			items.push({ jobId: item.itemId, updateId: 0, messageId: anchor, text: renderWorkItemPrompt(item), images: [], item, tier: item.authority, order });
 		} else if (record.type === "update") {
 			cursor = record.updateId;
+			if (record.jobId) updateRecords.set(record.jobId, record);
 			if (
 				record.disposition === "accepted" &&
 				record.jobId &&
@@ -620,7 +683,7 @@ export function recover(records: JournalRecord[], now = Date.now()): Recovery {
 					jobId: record.jobId,
 					updateId: record.updateId,
 					messageId: record.messageId,
-					text: record.text,
+					text: ownerPromptText(record),
 					telegramDate: record.telegramDate,
 					images: record.images ?? [],
 					captureRequired: record.schemaVersion === 3 && Boolean(record.images?.length),
@@ -654,9 +717,8 @@ export function recover(records: JournalRecord[], now = Date.now()): Recovery {
 		if (sentMembers === batch.memberJobIds.length) return false;
 		throw new StateCorruptionError("Inbound batch has partially terminal legacy members");
 	});
-	const batchJobs: Job[] = recoverableBatches.filter((batch) => batch.state !== "open" || new Date(batch.readyAt).valueOf() <= now).map((batch) => ({ jobId: batch.batchId, batchId: batch.batchId, updateId: updateByJobId.get(batch.memberJobIds[0]!)?.updateId ?? 0, messageId: batch.finalMessageId, text: batch.text, images: [], memberJobIds: batch.memberJobIds, messageIds: batch.messageIds, segmentSha256: batch.segmentSha256, boundaries: batch.boundaries, tier: "owner" as const, order: updateByJobId.get(batch.memberJobIds[0]!)?.order ?? 0 }));
-	const tierRank = (job: Job) => (job.tier === "peer" ? 1 : 0);
-	const unsent = [...updates.filter((job) => !memberJobIds.has(job.jobId)), ...batchJobs, ...items].filter((job) => !sent.has(job.jobId) && (!finished.has(job.jobId) || ready.has(job.jobId)) && (job.images.length === 0 || job.captureRequired || capturedInboundJobs.has(job.jobId))).sort((a, b) => tierRank(a) - tierRank(b) || (a.order ?? 0) - (b.order ?? 0));
+	const batchJobs: Job[] = recoverableBatches.filter((batch) => batch.state !== "open" || new Date(batch.readyAt).valueOf() <= now).map((batch) => ({ jobId: batch.batchId, batchId: batch.batchId, updateId: updateByJobId.get(batch.memberJobIds[0]!)?.updateId ?? 0, messageId: batch.finalMessageId, text: batchPromptText(batch, batch.memberJobIds.map((id) => updateRecords.get(id))), images: [], memberJobIds: batch.memberJobIds, messageIds: batch.messageIds, segmentSha256: batch.segmentSha256, boundaries: batch.boundaries, tier: "owner" as const, order: updateByJobId.get(batch.memberJobIds[0]!)?.order ?? 0 }));
+	const unsent = [...updates.filter((job) => !memberJobIds.has(job.jobId)), ...batchJobs, ...items].filter((job) => !skipped.has(job.jobId) && !sent.has(job.jobId) && (!finished.has(job.jobId) || ready.has(job.jobId)) && (job.images.length === 0 || job.captureRequired || capturedInboundJobs.has(job.jobId))).sort((a, b) => dispatchRank(a) - dispatchRank(b) || (a.order ?? 0) - (b.order ?? 0));
 	const actionable = unsent.filter((job) => !interrupted.has(job.jobId));
 	const retiredTasks=new Set(records.flatMap(r=>(r.type==='task_state'&&r.state==='completed')||r.type==='task_abandoned'?[r.taskId]:[]));
 	const prompts = actionable.filter((job) => !job.command&&!retiredTasks.has(job.item?.taskId??job.jobId));
@@ -794,6 +856,11 @@ export class TelegramOwnerBridge {
 		const plan=this.records.findLast(r=>r.type==='group_send_planned'&&r.work?.kind==='reply'&&r.work.requestId===obligation.requestId&&r.work.recipientBotId===obligation.recipientBotId&&this.records.some(a=>a.type==='group_send_accepted'&&a.sendId===r.sendId));
 		return plan?.type==='group_send_planned'&&plan.work?.kind==='reply'?plan.work:undefined;
 	}
+	async failBeforeStart(job: Job, text: string): Promise<void> {
+		await this.prepareOutput(job, "terminal", "failed");
+		await this.append({ type: "reply_ready", jobId: job.jobId, text, timestamp: new Date(this.now()).toISOString() });
+	}
+
 	private async retireSuppliedReply(job:Job):Promise<boolean>{
 		const reply=this.acceptedTerminalReply(job);
 		if(!reply)return false;
@@ -855,6 +922,21 @@ export class TelegramOwnerBridge {
 		return recover(this.records, this.now()).queued.length;
 	}
 
+	private hasPendingWork(): boolean {
+		const state = recover(this.records, this.now());
+		return Boolean(this.active) || state.queued.length > 0 || state.uncertain.length > 0 || state.pendingCommands.length > 0 || state.uncertainCommands.length > 0 || this.nextBatchReadyDelayMs !== undefined;
+	}
+
+	private async skipSupersededIdleWork(): Promise<void> {
+		const queued = recover(this.records, this.now()).queued;
+		const collectingPrivate = this.nextBatchReadyDelayMs !== undefined;
+		for (const job of queued) {
+			if (job.item?.admission !== "idle") continue;
+			if (!collectingPrivate && !queued.some((other) => other.jobId !== job.jobId && dispatchRank(other) < dispatchRank(job))) continue;
+			await this.append({ type: "work_skipped", jobId: job.jobId, reason: "higher-priority", timestamp: new Date(this.now()).toISOString() });
+		}
+	}
+
 	/** Pending private-chat replies, which hold back further private dispatch to keep replies in order. */
 	get pendingReplyCount(): number {
 		return recover(this.records, this.now()).repliesToRetry.filter((job) => !job.item || job.item.reply.kind === "private").length;
@@ -878,12 +960,40 @@ export class TelegramOwnerBridge {
 			const { type: _type, schemaVersion: _schemaVersion, ...item } = existing;
 			return { item, duplicate: true };
 		}
+		if (input.admission === "idle" && this.hasPendingWork()) throw new IdleAdmissionRefused();
 		const { itemId: _ignored, ...fields } = input;
 		const record: Extract<JournalRecord, { type: "work_item" }> = { type: "work_item", schemaVersion: 1, ...fields, itemId, timestamp: new Date(this.now()).toISOString() };
 		validateWorkItem(record);
 		await this.append(record);
 		const { type: _type, schemaVersion: _schemaVersion, ...item } = record;
 		return { item, duplicate: false };
+	}
+
+	/** Queue a follow-up from the active turn. It inherits that turn's audience and does not use the queue endpoint. */
+	async queueFollowUp(toolCallId: string, input: { text: string; model?: string; thinking?: string }): Promise<{ item: WorkItem; duplicate: boolean }> {
+		const parent = this.active;
+		if (!parent || this.status !== "running" || parent.command) throw new Error("A follow-up can only be queued during an active turn");
+		if (!toolCallId || !input.text.trim()) throw new Error("A follow-up needs the tool call and text");
+		const audience = parent.item ?? {
+			channel: "private" as const,
+			authority: "owner" as const,
+			sender: "the owner",
+			reply: parent.messageId > 0 ? { kind: "private" as const, messageId: parent.messageId } : { kind: "private" as const },
+		};
+		const restriction = (parent.item?.context ?? []).filter((line) => line.startsWith("Informational result for completed request ") && line.endsWith("Do not resume its old destination."));
+		return this.admitItem({
+			channel: audience.channel,
+			authority: audience.authority,
+			sender: audience.sender,
+			text: input.text,
+			reply: audience.reply,
+			followUp: true,
+			...(parent.item?.information ? { information: true } : {}),
+			context: ["Follow-up queued from the active turn.", ...restriction],
+			idempotencyKey: `self-queue:${parent.jobId}:${toolCallId}`,
+			...(input.model ? { model: input.model } : {}),
+			...(input.thinking ? { thinking: input.thinking } : {}),
+		});
 	}
 
 	get pendingCommands(): Job[] {
@@ -970,56 +1080,47 @@ export class TelegramOwnerBridge {
 		return [...this.records].reverse().find((record): record is Extract<JournalRecord, { type: "update" }> => record.type === "update" && record.jobId === jobId);
 	}
 
-	private async addTextToBatch(job: Job): Promise<string> {
+	/**
+	 * Admits a private text part. A part Desktop could not have cut further (at most 1984 code points) is final:
+	 * it closes the open batch it continues, or stays a standalone job. A longer part opens or extends a batch that
+	 * waits three seconds from admission for a continuation. A part joins only before that deadline
+	 * and only when Desktop's cut rule reproduces the previous part with some joiner.
+	 * Returns the batch the part joined, or undefined for a standalone job.
+	 */
+	private async addTextToBatch(job: Job, part: TelegramText): Promise<string | undefined> {
 		const now = this.now();
+		const final = !mayHaveContinuation(part.text);
 		let open = this.latestOpenBatch();
+		let joiner: string | undefined;
 		if (open) {
 			const previousJobId = open.memberJobIds.at(-1);
-			const previousUpdate = previousJobId ? this.updateForJob(previousJobId) : undefined;
-			const sameTelegramDate = previousUpdate?.telegramDate !== undefined
-				&& job.telegramDate !== undefined
-				&& previousUpdate.telegramDate === job.telegramDate;
-			if (!sameTelegramDate || now >= new Date(open.readyAt).valueOf()) {
+			const previous = previousJobId ? this.updateForJob(previousJobId) : undefined;
+			if (previous && now < new Date(open.readyAt).valueOf()) joiner = chooseSplitJoiner(telegramTextOf(previous), part)?.joiner;
+			if (joiner === undefined) {
 				await this.sealOpenBatch();
 				open = undefined;
 			}
 		}
-		const readyAt = new Date(now + this.inboundQuietWindowMs).toISOString();
+		const readyAt = final ? open?.readyAt ?? new Date(now).toISOString() : new Date(now + PRIVATE_COLLECTION_MS).toISOString();
 		if (!open) {
+			if (final) return undefined;
 			const batchId = randomUUID();
 			await this.append({ type: "inbound_batch", schemaVersion: 1, batchId, revision: 1, state: "open", openedAt: new Date(now).toISOString(), readyAt, memberJobIds: [job.jobId], messageIds: [job.messageId], segmentSha256: [sha256(job.text)], boundaries: [{ start: 0, end: job.text.length }], text: job.text, finalMessageId: job.messageId });
 			return batchId;
 		}
-		const start = open.text.length + 2;
-		await this.append({ ...open, revision: open.revision + 1, readyAt, memberJobIds: [...open.memberJobIds, job.jobId], messageIds: [...open.messageIds, job.messageId], segmentSha256: [...open.segmentSha256, sha256(job.text)], boundaries: [...open.boundaries, { start, end: start + job.text.length }], text: `${open.text}\n\n${job.text}`, finalMessageId: job.messageId });
+		const start = open.text.length + joiner!.length;
+		const extended: BatchRecord = { ...open, revision: open.revision + 1, readyAt, memberJobIds: [...open.memberJobIds, job.jobId], messageIds: [...open.messageIds, job.messageId], segmentSha256: [...open.segmentSha256, sha256(job.text)], boundaries: [...open.boundaries, { start, end: start + job.text.length }], text: `${open.text}${joiner}${job.text}`, finalMessageId: job.messageId };
+		await this.append(extended);
+		if (final) await this.append({ ...extended, revision: extended.revision + 1, state: "sealed" });
 		return open.batchId;
 	}
 
-	/** Moves the full quiet-window origin to now for batches this poll created or extended. Sealed history is left closed. */
-	rearmQuietDeadline(batchIds: readonly string[]): Promise<void> {
-		return this.batchWork(() => this.rearmQuietDeadlineNow(batchIds));
-	}
-
-	private async rearmQuietDeadlineNow(batchIds: readonly string[]): Promise<void> {
-		if (this.inboundQuietWindowMs <= 0 || batchIds.length === 0) return;
-		const readyAt = new Date(this.now() + this.inboundQuietWindowMs).toISOString();
-		const seen = new Set<string>();
-		for (const batchId of batchIds) {
-			if (seen.has(batchId)) continue;
-			seen.add(batchId);
-			const latest = this.latestBatch(batchId);
-			if (!latest || latest.state !== "open" || latest.readyAt === readyAt) continue;
-			await this.append({ ...latest, revision: latest.revision + 1, readyAt });
-		}
-	}
-
-	ingestBatch(updates: TelegramUpdate[], local?: (update: TelegramUpdate) => Promise<boolean>, onAccepted?: (job: Job) => void): Promise<Recovery & { acceptedModelInput: boolean; acceptedModelInputCount: number; touchedBatchIds: string[] }> {
+	ingestBatch(updates: TelegramUpdate[], local?: (update: TelegramUpdate) => Promise<boolean>, onAccepted?: (job: Job) => void): Promise<Recovery & { acceptedModelInput: boolean; acceptedModelInputCount: number }> {
 		return this.batchWork(() => this.ingestBatchNow(updates, local, onAccepted));
 	}
 
-	private async ingestBatchNow(updates: TelegramUpdate[], local?: (update: TelegramUpdate) => Promise<boolean>, onAccepted?: (job: Job) => void): Promise<Recovery & { acceptedModelInput: boolean; acceptedModelInputCount: number; touchedBatchIds: string[] }> {
+	private async ingestBatchNow(updates: TelegramUpdate[], local?: (update: TelegramUpdate) => Promise<boolean>, onAccepted?: (job: Job) => void): Promise<Recovery & { acceptedModelInput: boolean; acceptedModelInputCount: number }> {
 		const seen = new Set(this.records.filter((r) => r.type === "update").map((r) => r.updateId));
-		const touchedBatchIds: string[] = [];
 		let acceptedModelInputCount = 0;
 		for (const update of updates) {
 			if (seen.has(update.update_id)) {
@@ -1054,7 +1155,8 @@ export class TelegramOwnerBridge {
 				disposition = message ? "unauthorized" : "unsupported";
 			}
 			const accepted = disposition === "accepted";
-			const text = message?.text?.trim() || message?.caption?.trim() || "Please analyze this image.";
+			// Desktop keeps the indentation in front of a leading code block; trim the way it does.
+			const text = (message?.text ? desktopTrim({ text: message.text, entities: message.entities ?? [] }).text : "") || message?.caption?.trim() || "Please analyze this image.";
 			const parsedCommand = accepted ? parseTelegramOwnerCommand(text) : undefined;
 			const jobId = accepted ? randomUUID() : undefined;
 			const command = parsedCommand?.kind === "known" ? parsedCommand.name : parsedCommand ? "unknown" as const : undefined;
@@ -1064,16 +1166,13 @@ export class TelegramOwnerBridge {
 				if (!command) acceptedModelInputCount += 1;
 				let batchId: string | undefined;
 				if (!command && !image && Boolean(message?.text?.trim()) && this.inboundQuietWindowMs > 0) {
-					batchId = await this.addTextToBatch(job);
-					touchedBatchIds.push(batchId);
+					batchId = await this.addTextToBatch(job, { text, entities: entitiesForText(message!.text!, text, message!.entities) });
 				} else await this.sealOpenBatch();
 				onAccepted?.(batchId ? { ...job, jobId: batchId, batchId } : job);
 			}
 			seen.add(update.update_id);
 		}
-		// Publish the post-admission deadline before another batch operation can seal.
-		await this.rearmQuietDeadlineNow(touchedBatchIds);
-		return { ...recover(this.records, this.now()), acceptedModelInput: acceptedModelInputCount > 0, acceptedModelInputCount, touchedBatchIds };
+		return { ...recover(this.records, this.now()), acceptedModelInput: acceptedModelInputCount > 0, acceptedModelInputCount };
 	}
 
 	private classifyGroup(update: TelegramUpdate): GroupUpdatePayload | undefined {
@@ -1278,7 +1377,7 @@ export class TelegramOwnerBridge {
 		const noticed = new Set(this.openActivities().map((activity) => activity.jobId));
 		return recover(this.records, this.now()).queued
 			.map((job, position) => ({ job, position }))
-			.filter(({ job }) => job.jobId !== this.active?.jobId && !noticed.has(job.jobId));
+			.filter(({ job }) => job.item?.admission !== "idle" && job.jobId !== this.active?.jobId && !noticed.has(job.jobId));
 	}
 
 	async interruptUncertain(reason: string, notice?: string): Promise<Job[]> {
@@ -1423,10 +1522,19 @@ export class TelegramOwnerBridge {
 		resolveItemImages?: (item: WorkItem) => Promise<ResolvedImage[]>,
 		/** Jobs whose destination is unavailable, such as a paused group, stay queued. */
 		canDispatch?: (job: Job) => boolean,
+		beforePrompt?: (job: Job) => Promise<"send" | "fail">,
 	): Promise<Job | undefined> {
 		if (this.active || this.stopped) return undefined;
 		await this.sealReadyBatches();
-		const job = recover(this.records, this.now()).queued.find((candidate) => canDispatch?.(candidate) ?? true);
+		await this.skipSupersededIdleWork();
+		const collectingPrivate = this.nextBatchReadyDelayMs !== undefined;
+		let job = recover(this.records, this.now()).queued.find((candidate) =>
+			(!collectingPrivate || dispatchRank(candidate) === 0) && (canDispatch?.(candidate) ?? true));
+		while (job && beforePrompt && await beforePrompt(job) === "fail") {
+			await this.failBeforeStart(job, "The instruction was not run. The model or thinking level could not be applied, and the current chat model was not substituted.");
+			job = recover(this.records, this.now()).queued.find((candidate) =>
+				(!collectingPrivate || dispatchRank(candidate) === 0) && (canDispatch?.(candidate) ?? true));
+		}
 		if (!job) return undefined;
 		const archived = this.capturedMedia(job.jobId, "in").map((record) => record.attachment);
 		const captured = job.images.length ? await resolveImages?.(job.images, archived) : undefined;

@@ -355,6 +355,47 @@ test("journal-proven formatted replies align by exact plain projection while ret
 	assert.equal(report.items[3]?.markdown, "# answer");
 });
 
+for (const kind of ["job", "batch"] as const) {
+	test(`journal correlation preserves exact rendered ${kind} prompts and rejects discrepancies`, async (t) => {
+		const current = await fixture(t);
+		const htmlPath = join(current.exportRoot, "messages.html");
+		const html = (await readFile(htmlPath, "utf8")).replace(">first pi.</div>", "><strong>first</strong> pi.</div>");
+		await writeFile(htmlPath, html);
+		const source = JSON.parse(await readFile(current.sourcePath, "utf8"));
+		source.pages[0].size = Buffer.byteLength(html); source.pages[0].sha256 = sha(html);
+		await writeFile(current.sourcePath, JSON.stringify(source));
+		const boundary = JSON.parse(await readFile(current.boundaryPath, "utf8"));
+		boundary.sourceSetManifestSha256 = sha(await readFile(current.sourcePath));
+		boundary.firstPi.normalizedSha256 = sha(markdownCompatibilityKey("**first** pi."));
+		await writeFile(current.boundaryPath, JSON.stringify(boundary));
+		const sessionPath = join(current.sessionRoot, "pi.jsonl");
+		const session = (await readFile(sessionPath, "utf8")).trimEnd().split("\n").map((line) => JSON.parse(line));
+		const prompt = `[telegram-${kind}:synthetic-job]\n**first** pi.`;
+		const savePrompt = async (content: string) => {
+			session[1].message.content = content;
+			await writeFile(sessionPath, `${session.map(JSON.stringify).join("\n")}\n`);
+		};
+		await savePrompt(prompt);
+		const first = { type: "update", disposition: "accepted", jobId: kind === "job" ? "synthetic-job" : "part-1", text: kind === "job" ? "first pi." : "first", entities: [{ type: "bold", offset: 0, length: 5 }] };
+		const records = kind === "job" ? [first] : [first,
+			{ type: "update", disposition: "accepted", jobId: "part-2", text: "pi." },
+			{ type: "inbound_batch", schemaVersion: 1, batchId: "synthetic-job", revision: 1, text: "first pi.", memberJobIds: ["part-1", "part-2"], boundaries: [{ start: 0, end: 5 }, { start: 6, end: 9 }] },
+		];
+		const journalPath = join(current.root, "control", "rendered-journal.jsonl");
+		const saveJournal = (sessionId: string) => writeFile(journalPath, `${[...records, { type: "dispatched", jobId: "synthetic-job", sessionId }, { type: "reply_ready", jobId: "synthetic-job", text: "_answer_ [call](tel:+15550100)" }].map((record) => JSON.stringify(record)).join("\n")}\n`, { mode: 0o600 });
+		const run = () => new TelegramArchiveImporter().run({ exportRoot: current.exportRoot, sourceSetManifestPath: current.sourcePath, boundaryManifestPath: current.boundaryPath, speakerMapPath: current.speakerPath, piSessionRoot: current.sessionRoot, piSessionPaths: ["pi.jsonl"], journalPath, checkpointPath: current.checkpointPath });
+		await saveJournal("pi-session");
+		const report = await run();
+		assert.equal(report.piAligned, 2);
+		assert.equal(report.items.find((item) => item.pi?.entryId === "user0001")?.markdown, "**first** pi.");
+		await savePrompt(prompt.replace("**first**", "_first_"));
+		await assert.rejects(run, { code: "JOURNAL_CORRELATION_CONFLICT" });
+		await savePrompt(prompt);
+		await saveJournal("wrong-session");
+		await assert.rejects(run, { code: "JOURNAL_CORRELATION_CONFLICT" });
+	});
+}
+
 test("explicit positive and negative HTML-to-Pi timestamp offsets disambiguate repeated journal-proven text", async (t) => {
 	const current = await fixture(t);
 	const htmlPath = join(current.exportRoot, "messages.html");

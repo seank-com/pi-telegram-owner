@@ -11,7 +11,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
 import { PollerLock, systemBootIdentity, systemPidState, type BootIdentity, type PidState } from "./runtime.ts";
 
-import { MAX_IMAGE_BYTES, renderWorkItemPrompt, turnFailureNotice, validateMediaLifecycle, WORK_ITEM_MARKER_PREFIX, type ArchivedTelegramAttachment, type JournalRecord, type ResolvedImage, type WorkItem } from "./core.ts";
+import { batchPromptText, MAX_IMAGE_BYTES, ownerPromptText, renderWorkItemPrompt, turnFailureNotice, validateMediaLifecycle, WORK_ITEM_MARKER_PREFIX, type ArchivedTelegramAttachment, type JournalRecord, type ResolvedImage, type WorkItem } from "./core.ts";
 
 export interface TelegramMarkdownProjectorConfig {
 	enabled: true;
@@ -519,12 +519,13 @@ async function buildCandidates(records: readonly JournalRecord[], mediaEvents: r
 	for (const plan of photoPlans) validateArchivedAttachment(plan.attachment);
 	// Journal position orders private jobs (as Telegram update order does) and work items together.
 	const position = new Map<JournalRecord, number>(records.map((record, index) => [record, index]));
-	const logical: Array<{ jobId: string; text: string; legacyText?: string; command?: string; timestamp: string; telegramDate?: number; updateId: number | null; messageId?: number; batch?: Extract<JournalRecord, { type: "inbound_batch" }>; item?: WorkItem; order: number }> = updates.filter((update) => update.command || !batchMembers.has(update.jobId!)).map((update) => ({ jobId: update.jobId!, text: update.text!, command: update.command, timestamp: update.timestamp, telegramDate: update.telegramDate, updateId: update.updateId, messageId: update.messageId, order: position.get(update)! }));
+	const logical: Array<{ jobId: string; text: string; legacyText?: string; command?: string; timestamp: string; telegramDate?: number; updateId: number | null; messageId?: number; batch?: Extract<JournalRecord, { type: "inbound_batch" }>; item?: WorkItem; order: number }> = updates.filter((update) => update.command || !batchMembers.has(update.jobId!)).map((update) => { const text = ownerPromptText(update); return { jobId: update.jobId!, text, ...(text !== update.text ? { legacyText: update.text! } : {}), command: update.command, timestamp: update.timestamp, telegramDate: update.telegramDate, updateId: update.updateId, messageId: update.messageId, order: position.get(update)! }; });
 	for (const batch of latestBatches.values()) {
 		const members = batch.memberJobIds.map((jobId) => updates.find((update) => update.jobId === jobId));
 		if (members.some((member) => !member)) throw new ArchiveCorruptionError("Inbound batch member update is missing");
 		const first = members[0]!; const last = members.at(-1)!;
-		logical.push({ jobId: batch.batchId, text: batch.text, timestamp: last.timestamp, telegramDate: first.telegramDate, updateId: last.updateId, messageId: batch.finalMessageId, batch, order: position.get(first)! });
+		const text = batchPromptText(batch, members);
+		logical.push({ jobId: batch.batchId, text, ...(text !== batch.text ? { legacyText: batch.text } : {}), timestamp: last.timestamp, telegramDate: first.telegramDate, updateId: last.updateId, messageId: batch.finalMessageId, batch, order: position.get(first)! });
 	}
 	// Work items answered in the private chat contribute only their outbound reply; the instruction is not a Telegram message.
 	for (const record of records) {

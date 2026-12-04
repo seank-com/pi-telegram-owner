@@ -21,6 +21,7 @@ Pi lifecycle hooks. The major responsibilities are:
 | [`index.ts`](../src/index.ts) | Starts and stops resources, serializes bridge operations, dispatches Pi turns and connects delivery to lifecycle events. |
 | [`runtime.ts`](../src/runtime.ts) | Validates configuration, owns the poller lock, calls Telegram and manages polling, typing and ephemeral activity. |
 | [`core.ts`](../src/core.ts), [`work.ts`](../src/work.ts) | Classify updates, append/recover the private transport journal and track queues, tasks, dependencies and delivery outcomes. |
+| [`telegram-split.ts`](../src/telegram-split.ts) | Port Telegram Desktop's long-message cut rule, choose the joiner between split parts and render message entities as Markdown. |
 | [`commands.ts`](../src/commands.ts), [`selectors.ts`](../src/selectors.ts) | Own shared menu/help metadata, parse ordinary commands and implement local model/thinking pickers without model turns. `index.ts` executes ordinary commands. |
 | [`preferences.ts`](../src/preferences.ts) | Merge the current model/thinking defaults into Pi's public project settings file and publish the replacement atomically. |
 | [`group-runtime.ts`](../src/group-runtime.ts), [`endpoint.ts`](../src/endpoint.ts), [`group-tools.ts`](../src/group-tools.ts) | Coordinate group membership, routing, elections and peer delivery; accept local work and expose group tools. |
@@ -53,22 +54,19 @@ for the others.
    not calculated on this receipt path. Commands retain truthful eligibility
    checks: their receipt acknowledges durable input, not permission to run.
 2. Local selectors and ordinary commands take their control paths. Accepted
-   conversation input joins the owner's queue; text fragments are collected
-   through the configured quiet window. A batch created or extended by a poll
+   conversation input joins the owner's queue. Long pasted text that Telegram
+   Desktop split into parts is collected and reassembled as described in
+   "Split private messages" below. A batch created or extended by a poll
    receives that full window after deferred media, reply, command, and
    queued-notice work. The poll callback returns the durable cursor without
    awaiting that work or feedback HTTP. Local model/thinking selectors retain
    their separate durable control path and picker feedback. A coalesced serial
    work pump owns ordinary command and conversation work;
-   pending touched batches are rearmed before seal/dispatch and after the pump's
-   notices, so housekeeping cannot consume the collection budget. Admission's
-   initial deadline and rearm are one batch operation, preventing another lane
-   from sealing an intermediate revision.
-   Empty polls and polls that do not create or extend the batch do not move an
-   existing deadline. Once that deadline has passed, the batch is durably sealed
-   even while Pi is busy; dispatch still waits for idle. Restart uses the latest
-   durable deadline. A crash before the post-maintenance revision leaves the
-   admission-time deadline. Photos are captured before dispatch.
+   housekeeping does not rearm private collection. Each admitted long part
+   records its deadline durably; empty and unrelated polls leave it unchanged.
+   Once the deadline passes, the batch is durably sealed even while Pi is busy;
+   dispatch still waits for idle. Restart uses the latest durable deadline.
+   Photos are captured before dispatch.
 3. When Pi and delivery state permit, `dispatchNext()` records the work and sends
    its envelope/input to the existing Pi session. Lifecycle hooks start private
    activity, promote the existing receipt to `Thinking (NN%)`, update it from
@@ -115,7 +113,8 @@ setters. The controls and recovery contract are detailed below.
 
 `GroupRuntime` records/routes owner group updates and receives peer wake-ups
 through `endpoint.ts`; local automation enters through the same endpoint's
-instruction route. Admitted work joins the same bridge and Pi session as private
+instruction route. A sister can also queue a follow-up from her active turn.
+That admission does not use the instruction route. Admitted work joins the same bridge and Pi session as private
 work. Group messages also enter `GroupJournal`, which owns room history and
 claim coordination. Task authority, priority, dependency state and the pinned
 reply destination determine execution and output; sharing a session does not
@@ -181,6 +180,10 @@ A cancelled external switch/fork/tree transition has no public cancellation
 notification and can leave selector admission blocked until `session_start` or
 a completed tree navigation. See [operator guidance](setup.md#local-model-and-thinking-selectors).
 
+## Owner reload
+
+`/reload` is an authenticated, argument-free private owner command. It is idle-only. The extension starts the durable command, then dispatches the internal `telegram-reload` command. That handler calls `ExtensionCommandContext.reload()` and returns. It does not use the old extension context after reload. The replacement runtime completes the command on `session_start` with reason `reload`, using that runtime's session and context. Queued journal work is not interrupted by the reload shutdown and is dispatched by the new runtime. A busy session refuses the command. A reload that never reaches the new runtime stays an uncertain command and is reported as interrupted on a later start, not as success.
+
 ## Project preference save
 
 `/save` is an authenticated, argument-free private owner command in the ordinary
@@ -226,7 +229,10 @@ admission; discovery is limited to the supplied session input set. Existing
 hashed speaker controls remain supported through explicit paths. Dry-run and
 commit refuse unresolved placeholders with file/entry diagnostics, then validate
 source manifests, speaker maps, Pi boundary anchors and explicit admitted
-sessions. Dry-run binds a content-free checkpoint
+sessions. Journal-backed prompt correlation requires the same session and an exact
+match to either the dispatch-rendered prompt (including split-part formatting)
+or the recorded plain prompt used by earlier live sessions. The saved Pi Markdown
+is retained. Dry-run binds a content-free checkpoint
 to exact inputs. Commit requires that plan, protected output and atomic idempotent
 publication. Unsupported markup, changed source, corrupt state or cancellation
 fails explicitly. Source files, session JSONL and journals are not indexed.
@@ -275,6 +281,51 @@ audit evidence falls back to the established bounded tool name, never raw tool
 arguments. Persisted identifiers/types are checked against the versioned
 observability contract.
 
+## Split private messages
+
+Telegram Desktop cuts a message longer than 4,096 code points (8,192 with
+Premium) into several messages before sending. Its cut rule (`CutPart` and
+`Trim` in lib_ui `text_entity.cpp`) is deterministic, and
+`src/telegram-split.ts` ports it: only positions after half the limit are
+candidates; a blank line outranks a newline next to a quote or code block, which
+outranks a newline, then a space after `.?!`, after `,:;`, any space, a word
+separator, and finally a mid-word position; the highest rank wins and ties go to
+the latest position; whitespace is trimmed on both sides of the cut. A cut lands
+inside a formatted span only when that span covers the whole window, in which
+case the part is exactly the limit and Desktop drops that span's formatting.
+
+Admission (`TelegramOwnerBridge.addTextToBatch`) uses that rule:
+
+- A private text of at most 1,984 code points cannot be a non-final part (the
+  earliest cut is after code point 2,048; 64 code points absorb trimming). It
+  closes the batch it continues, or is queued at once as its own job.
+- A longer text opens a batch, or extends the open one, and waits 3,000 ms from admission for a
+  possible continuation.
+- A text continues the open batch only when admitted strictly before the current
+  3,000 ms deadline and re-running the cut rule on
+  `previous + joiner + next` reproduces the previous part exactly for one of
+  `"\n\n"`, `"\n"`, `" "` or `""` at either limit. That joiner is recorded in
+  the batch text between the segment boundaries. When several joiners
+  reproduce the cut, the one with the lowest cut rank is chosen; at a quote or
+  code block edge a newline and a blank line can be indistinguishable. When
+  none reproduces, the open batch is sealed and the text is handled on its own.
+
+The model sees Telegram formatting as Markdown. Message entities (UTF-16
+offsets, which index JavaScript strings directly) are rendered as fenced code
+with its language, inline code, `>` quotes, bold, italic, strikethrough,
+underline, spoilers and links. A code block or quote cut in two is rendered as
+one block. The journal keeps the raw text, entities and joiners; rendering is
+derived from them (`ownerPromptText`, `batchPromptText`) by both dispatch and
+Markdown projection. Projection also accepts the raw text that earlier versions
+dispatched.
+
+What a cut loses cannot be recovered: extra whitespace removed at the cut and
+the formatting of a span Desktop hard-cut. A single long message with no line
+break after code point 2,048, followed inside the collection window by another message,
+is indistinguishable from a split and is joined. Desktop's "Send as file"
+action sends a large paste as a document instead; the bridge does not accept
+text documents.
+
 ## Restrictions register
 
 Review this register in every PR against code, tests and dependencies. It records
@@ -286,15 +337,15 @@ is named. This is not an exhaustive inventory of every protocol/library bound.
 
 | Restriction | Why (what failure does it prevent) |
 | --- | --- |
-| Private text quiet window: default 4,000 ms, runtime configuration 100-5,000 ms (`inboundQuietWindowMs`); fixture bridge 0 disables batching. Location: core/runtime configuration and the admission/work-pump paths. A touched open batch gets the full window after deferred maintenance, including notices, with a pre-dispatch revision; unrelated polls do not move it. | The origin move prevents internal processing from consuming the four-second collection budget. Explicit approval: issue #13, 2026-11-10. That narrow approval does not establish approval of the older numeric configuration range. Polls remain sequential and dispatched history stays closed. Sean's 2026-11-16 feedback change separates their durable-admission return from deferred housekeeping, without changing the collection value. |
-| Private text fragments must also have exactly equal Telegram `message.date` values. Location: `src/core.ts:addTextToBatch`; fixed matcher. | Different whole-second timestamps immediately seal an open batch even inside the quiet window. This is a known cross-second paste limitation, not timestamp rewriting. The intended long-term rationale/approval for that restriction is not established; retaining the deadline improvement does not authorize a broader grouping rule. |
+| Private text split collection: over 1,984 code points opens or extends a fixed 3,000 ms admission window; at most 1,984 dispatches immediately or seals a matching batch. Maintenance does not move the deadline. Fixture bridge 0 disables collection. Group timing remains separately configured by `inboundQuietWindowMs` (default 4,000 ms; runtime range 100–5,000 ms). Location: `src/core.ts:addTextToBatch`, `src/group-runtime.ts`. Approval: owner feedback on PR #19 for the fixed private rule. | Prevents partial paste dispatch while keeping short texts immediate. |
+| A private text joins the open batch only when admission is strictly before the private deadline and Telegram Desktop's cut rule reproduces the previous part with one joiner. Location: `src/core.ts:addTextToBatch`, `src/telegram-split.ts:chooseSplitJoiner`. Approval: pending owner review of the split-message reassembly change. | Prevents unrelated messages from being merged while allowing a paste whose parts cross a second boundary. The cut rule is ported from Desktop and validated against that port, not against captured Desktop traffic. |
 | tests/core.test.ts quiet-timer fixture: 600,000 ms outer test timeout across its busy-expiry cases. Component test maintainers own this fixed value. Explicit owner approval: ten-minute test-only cap and expired-timer correction, recorded in the release review. | Bounds a stalled qualification run. Cancellation is checked at fixture boundaries and teardown shuts down the fake transport. The scenarios use a controlled clock and observable journal state, not elapsed-time performance assertions; production quiet-window values are unchanged. |
 
 ### Other effective bounds and policies
 
 | Restriction | Why (what failure does it prevent) |
 | --- | --- |
-| HTTP request deadline 35,000 ms; long-poll parameter 25 seconds. Location: `src/runtime.ts:TelegramApiClient`. | Abort request waits under the existing transport envelope. Specific numeric necessity/approval is not established; a server poll parameter is not proof the whole request completes in that time. |
+| Pending dispatch order is private owner, then an owner group message, then routed sister messages, then local automation. A follow-up joins the back of the active turn's priority lane. It carries that turn's authority, channel, reply destination, including none, and information-only marker. Dedupe is the parent job plus the tool-call ID. It is admitted by `queueFollowUp`, not `POST /queue`. The tool accepts text and optional model/thinking only. Local `admission: "idle"` refuses without enqueue when work is already active or pending, and a later higher-priority item terminally skips it before start. No timer and no Telegram notice. Location: `src/core.ts` `dispatchRank`, `admitItem`, `queueFollowUp`, `dispatchNext`; `src/index.ts` `telegram_queue_followup`. Approval: Sean approved the dispatch slice in the group request carried as message 2048, and the follow-up tool in the group request carried as message 2075. The owner-group slot between private and sister was not named in 2048; it is kept so owner authority is not demoted, and it is flagged for review. Status counters remain `owner` and `peer`, not the three dispatch orders. | Prevents local automation from running ahead of private owner messages or routed sister messages, and prevents an idle-only instruction from starting after higher-priority work has arrived. A follow-up cannot widen the active turn's audience by choosing authority or destination. |
 | Reconnect backoff: base `min(30000,1000*2**min(failures,5))`, multiplier 0.75-1.25, capped 30,000 ms. Location: `src/runtime.ts:reconnectDelay`. | Current retry scheduling after poll failure. Approval for this policy/formula is not established by its age or tests. |
 | Archive mutation requires the existing exclusive file lock in `TelegramMarkdownProjector` / `PollerLock`; cooperating live projection and media synchronization on one instance queue behind the same mutation chain. No retry timer or new deadline. | Prevents competing manifest/media-event writes and preserves canonical predecessor integrity. Same-instance ordering retains the existing exclusive-write contract without a new admission cap; queued calls check cancellation before starting. The original specific lock-policy approval reference is not established. |
 | Active-step elapsed display: first suffix at 30,000 ms, updated every 30,000 ms. Locations: `TelegramStepClock` / activity worker in `src/runtime.ts` and command phases in `src/index.ts`; fixed by component maintainers. Approved by Sean on 2026-11-16 for visibility of time on an unchanged displayed step. | Shows `[HH:MM:SS]` without a deadline, whole-turn timer, automatic cancellation or new retry policy. Successful substantive status changes reset the clock; timer edits and duplicate statuses do not. Stops with the activity/phase lifecycle. |
@@ -370,8 +421,14 @@ Authority follows the authenticated sender, never message text:
   envelope includes that owner message from the shared journal so the receiving
   agent can read the original request instead of relying on the paraphrase.
 
-The queue has two tiers. Owner-authority items run before peer items; items
-are first in, first out within a tier. An active turn is never interrupted.
+Pending dispatch has three named orders, first in, first out within each.
+Private owner messages run first. Routed sister messages run second. Local
+automation runs third. A follow-up joins the back of the active turn's lane;
+it does not take the parent's former position. It carries the active turn's authority, channel, sender, reply
+destination, including no reply, and the information-only marker when that turn has one. It also carries a parent context line that says an informational result must not resume its old destination. It does not carry the parent's task, obligation, request text, attachments, admission, or other context. Repeating the same tool call during that same turn returns the original follow-up. The same tool-call ID from a different turn is a new follow-up. The tool accepts no destination or authority. Optional model and thinking use the same saved-default path as a local instruction. Restoration uses that existing helper: a false result from restoring the prior model is not retried, and a turn that had no current model cannot have one put back. An owner message in the group is not named by that split. It stays after
+private owner messages and before sister messages so owner authority is not
+demoted. `GET /status` still reports two counters, `owner` and `peer`; those
+are not the three dispatch orders. An active turn is never interrupted.
 Context-only group messages are not queued. Waiting tasks do not occupy the
 execution slot or prevent other queued work from running. A resumed task keeps
 its original authority and destination; the peer supplying a dependency result
@@ -645,8 +702,7 @@ sending; unknown recipients and attempts to answer another agent's obligation
 fail before publication. New Request bodies prepend any missing recipient
 @mentions, preserving existing case-insensitive mentions and the supplied text.
 Both the send plan and published group text include those mentions. Routing
-still uses the explicit recipient metadata: additional names mentioned in prose
-are not recipients. Replies and notifications do not gain automatic mentions.
+uses explicit recipient metadata. Before publication, the group send tool rejects a configured sister's @mention unless the message is a Request and lists her as a recipient. It does not convert Replies or Notifies into Requests. Untagged Replies and Notifies and owner chat are unchanged. Approved by Sean as conveyed in group message 2026; the group chat fixtures verify rejection without publication and valid Request routing.
 Recovery of an already accepted historical send never republishes it just to
 add a mention.
 
@@ -912,10 +968,17 @@ the private chat while delivery keeps retrying.
   - `{"kind": "group-message", "messageId": N}` from another agent: a wake-up
     for a journaled group message, verified and routed as described above.
   - `{"kind": "instruction", "text": "...", "reply": "private" | "group" | "none",
-    "source": "label", "id": "optional idempotency key"}` from local
-    automation: an owner-authority instruction. The final reply goes to the
-    private chat, the group, or nowhere. Repeating an `id` returns the original
-    item instead of queuing a duplicate.
+    "source": "label", "id": "optional idempotency key", "admission": "queue" | "idle"}`
+    from local automation: an owner-authority instruction in the third dispatch
+    order. The final reply goes to the private chat, the group, or nowhere. A started `reply: none` turn still shows a private activity card and typing. The card header is the instruction source and stays above the changing intent. Completion or cancellation clears the card and typing and sends no final reply. An idle refusal, or a skip before the turn starts, stays silent.
+    Omitted `admission` means queue-and-wait. Optional `model` is `provider/model` and optional `thinking` is a known level. They are stored on the work item. At dispatch, an omitted choice uses the saved project default, not a forced provider. The effective pair is applied before the prompt and the prior chat selection is restored in process, without writing defaults. If that pair cannot be applied, the instruction fails with a visible reply and the current chat model is not substituted. `idle` refuses without a journal
+    record or Telegram notice when a turn is active, work is already queued,
+    a command is pending, or a private batch is still open. If higher-priority
+    work arrives after that admission and before it starts, the instruction is
+    terminally skipped with a `work_skipped` record. There is no timer and no
+    Telegram notice. Repeating an `id` returns the original item instead of
+    queuing a duplicate.
+- `GET /models` lists the selectable `provider/model` IDs and the thinking levels `POST /queue` accepts for each. It uses the same public catalog and capability helper as `/model`. An empty session scope means every available model. The response has no credentials, endpoints, or provider authentication. If the host catalog cannot be read, or a session transition is open, the endpoint returns 503 instead of a guessed list.
 - `POST /coordinate` carries coordination between agents:
   - `{"kind": "claimed", "messageId": N, "agent": "username"}`: the receiver
     confirms the claim in the shared journal before acting on it.
@@ -927,7 +990,11 @@ the private chat while delivery keeps retrying.
   group is verified. It also reports local task identities, execution/waiting
   state, pending request/recipient identities and terminal dispositions without
   including task text or private destination details. `idle` describes the
-  execution queue, not the absence of waiting obligations. `ownerActivity` is
+  execution queue, not the absence of waiting obligations. `model` reports the
+  current session's live `provider/model` string, not a saved default. It is
+  `null` when there is no current model, the endpoint's session generation no
+  longer matches, a session switch is in progress, or a host transition is open.
+  `model` remains the current chat model. `thinking` is the current thinking level. `savedDefaultModel` is the persisted `provider/model` that a local instruction will run, or null when that selection cannot be verified. `savedDefaultThinking` is the persisted thinking level for that same selection. These are separate from the current chat selection. `ownerActivity` is
   a separate facts-only object. A successful response includes it:
 
   ```json

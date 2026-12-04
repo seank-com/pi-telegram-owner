@@ -22,6 +22,9 @@ import {
 } from "../src/core.ts";
 import { createTelegramOwnerExtension } from "../src/index.ts";
 import { LongPollSource } from "../src/runtime.ts";
+import { longText, paragraphText, splitFormatted, splitPaste } from "./split-fixture.ts";
+import { telegramEntitiesToMarkdown, type TelegramText } from "../src/telegram-split.ts";
+import { createHash } from "node:crypto";
 
 const OWNER = 7;
 const CHAT = 70;
@@ -613,7 +616,7 @@ test("quiet timer durably seals once during a busy turn and idle settlement disp
 	for (const expiredBeforeArm of [false, true]) {
 		await t.test(expiredBeforeArm ? "window expires during journal admission" : "window expires after timer admission", async sub => {
 			sub.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_700_000_000_000 });
-			const quietWindow = 100;
+			const quietWindow = 3_000;
 			type Handler = (event: any, ctx: ExtensionContext) => unknown;
 			const handlers = new Map<string, Handler[]>(); let onBatch: ((updates: TelegramUpdate[]) => Promise<number | undefined>) | undefined; let injected = ""; let idle = false;
 			const pi = { on(name: string, handler: Handler) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); }, registerCommand() {}, registerTool() {}, sendUserMessage(text: string) { injected = text; } } as unknown as ExtensionAPI;
@@ -627,10 +630,10 @@ test("quiet timer durably seals once during a busy turn and idle settlement disp
 			const emit = async (name: string, event: object) => { sub.signal.throwIfAborted(); for (const handler of handlers.get(name) ?? []) await handler(event, ctx); };
 			sub.after(async () => { for (const handler of handlers.get("session_shutdown") ?? []) await handler({ type: "session_shutdown", reason: "test" }, ctx); });
 			await emit("session_start", { type: "session_start", reason: "startup" });
-			await onBatch?.([textUpdate(50, "wait for idle")]);
+			const waiting = longText("wait for idle");
+			await onBatch?.([textUpdate(50, waiting)]);
 			// Poll completion is durable admission, not completion of the deferred work pump.
 			await new Promise(resolve => setImmediate(resolve));
-			if (expiredBeforeArm) assert.equal(journal.records.filter(record => record.type === "inbound_batch").at(-1)?.state, "open", "admission delay does not consume the post-maintenance deadline");
 			sub.mock.timers.tick(quietWindow);
 			// The timer enqueues resolved in-memory journal work. Drain its microtasks,
 			// not a wall-clock polling window or a loop waiting indefinitely for success.
@@ -643,7 +646,8 @@ test("quiet timer durably seals once during a busy turn and idle settlement disp
 			await new Promise(resolve => setImmediate(resolve)); sub.signal.throwIfAborted();
 			assert.equal(journal.records.length, recordCount, "expired busy timer must not spin or append repeatedly");
 			idle = true; await emit("agent_settled", { type: "agent_settled" });
-			assert.match(injected, /^\[telegram-batch:[0-9a-f-]{36}\]\nwait for idle$/);
+			assert.match(injected, /^\[telegram-batch:[0-9a-f-]{36}\]\n/);
+			assert.equal(injected.slice(injected.indexOf("\n") + 1), waiting);
 			assert.equal(journal.records.filter(record => record.type === "inbound_batch").at(-1)?.state, "dispatching");
 		});
 	}
@@ -822,137 +826,114 @@ test("legacy member terminals prevent aggregate batch replay", () => {
 	assert.throws(() => recover([...base, { type: "reply_sent", jobId: "member-1", messageId: "legacy-reply" }]), /partially terminal legacy members/);
 });
 
-test("same-date inbound batching is durable, restart-safe, and replies to the final member", async () => {
+test("split-paste batching is durable, restart-safe, keeps a fixed wait, and replies to the final member", async () => {
 	let now = 1_000;
 	const journal = new MemoryJournal();
 	const first = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => now });
 	await first.initialize();
-	await first.ingestBatch([textUpdate(1, "first", OWNER, CHAT, 100), textUpdate(2, "second", OWNER, CHAT, 100)]);
+	const paste = splitPaste("durable");
+	await first.ingestBatch([textUpdate(1, paste.parts[0]!, OWNER, CHAT, 100), textUpdate(2, paste.parts[1]!, OWNER, CHAT, 100)]);
 	assert.equal(first.queueDepth, 0);
-	assert.equal(first.nextBatchReadyDelayMs, 4_000);
+	// A second long part keeps the full fixed window.
+	assert.equal(first.nextBatchReadyDelayMs, 3_000);
 
 	now = 1_200;
 	const restarted = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => now });
 	await restarted.initialize();
-	assert.equal(restarted.nextBatchReadyDelayMs, 3_800);
-	now = 5_000;
+	assert.equal(restarted.nextBatchReadyDelayMs, 2_800);
+	now = 4_000;
 	let injected = "";
 	const job = await restarted.dispatchNext("session", (text) => { injected = text; });
 	assert.ok(job?.batchId);
-	assert.equal(job.text, "first\n\nsecond");
+	assert.equal(job.text, paste.text);
 	assert.deepEqual(job.messageIds, [10, 20]);
 	assert.equal(job.messageId, 20);
-	assert.match(injected, /^\[telegram-batch:[0-9a-f-]{36}\]\nfirst\n\nsecond$/);
+	assert.equal(injected, `[telegram-batch:${job.batchId}]\n${paste.text}`);
 	const snapshots = journal.records.filter((record) => record.type === "inbound_batch");
 	assert.equal(snapshots.at(-1)?.state, "dispatching");
-	assert.deepEqual(snapshots.at(-1)?.boundaries, [{ start: 0, end: 5 }, { start: 7, end: 13 }]);
+	const firstLength = paste.parts[0]!.length;
+	assert.deepEqual(snapshots.at(-1)?.boundaries, [{ start: 0, end: firstLength }, { start: firstLength + 2, end: firstLength + 2 + paste.parts[1]!.length }]);
 });
 
-test("same-date 3511 plus 1960 unit split coalesces across restart after the observed 2106ms gap", async () => {
+test("a short final part joins across restart after the observed 2106ms gap and dispatches without waiting", async () => {
 	let now = 1_000;
 	const journal = new MemoryJournal();
 	const first = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => now });
 	await first.initialize();
-	const left = "x".repeat(3_511); const right = "y".repeat(1_960);
-	await first.ingestBatch([textUpdate(1, left, OWNER, CHAT, 100)]);
-	assert.equal(first.nextBatchReadyDelayMs, 4_000);
+	const paste = splitPaste("gap", 2, "short");
+	await first.ingestBatch([textUpdate(1, paste.parts[0]!, OWNER, CHAT, 100)]);
+	assert.equal(first.nextBatchReadyDelayMs, 3_000);
 
 	now = 2_500;
 	const restarted = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => now });
 	await restarted.initialize();
 	now = 3_106;
-	await restarted.ingestBatch([textUpdate(2, right, OWNER, CHAT, 100)]);
-	assert.equal(restarted.nextBatchReadyDelayMs, 4_000);
-	now = 7_105;
-	assert.equal(await restarted.dispatchNext("session", () => undefined), undefined);
-	now = 7_106;
+	await restarted.ingestBatch([textUpdate(2, paste.parts[1]!, OWNER, CHAT, 101)]);
+	assert.equal(restarted.nextBatchReadyDelayMs, undefined);
 	const job = await restarted.dispatchNext("session", () => undefined);
-	assert.equal(job?.text, `${left}\n\n${right}`);
+	assert.equal(job?.text, paste.text);
 	assert.deepEqual(job?.messageIds, [10, 20]);
 });
 
-test("same-date arrival at 3999ms remains inside the quiet boundary", async () => {
+test("a long part arriving at 2999ms remains inside the quiet boundary", async () => {
 	let now = 1_000; const journal = new MemoryJournal(); const bridge = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => now }); await bridge.initialize();
-	await bridge.ingestBatch([textUpdate(1, "first", OWNER, CHAT, 100)]);
-	now = 4_999;
-	await bridge.ingestBatch([textUpdate(2, "inside", OWNER, CHAT, 100)]);
-	assert.equal(bridge.nextBatchReadyDelayMs, 4_000);
-	now = 8_999;
-	assert.equal((await bridge.dispatchNext("session", () => undefined))?.text, "first\n\ninside");
+	const paste = splitPaste("inside");
+	await bridge.ingestBatch([textUpdate(1, paste.parts[0]!, OWNER, CHAT, 100)]);
+	now = 3_999;
+	await bridge.ingestBatch([textUpdate(2, paste.parts[1]!, OWNER, CHAT, 102)]);
+	// 1.5 x the observed 2999ms gap exceeds the 3000ms cap.
+	assert.equal(bridge.nextBatchReadyDelayMs, 3_000);
+	now = 6_998;
+	assert.equal(await bridge.dispatchNext("session", () => undefined), undefined);
+	now = 6_999;
+	assert.equal((await bridge.dispatchNext("session", () => undefined))?.text, paste.text);
 });
 
-test("same-date arrivals at expiry remain separate and duplicate updates do not extend the timer", async () => {
+test("parts arriving after expiry remain separate and duplicate updates do not extend the timer", async () => {
 	let now = 1_000;
 	const journal = new MemoryJournal();
 	const bridge = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => now });
 	await bridge.initialize();
-	const first = textUpdate(1, "first", OWNER, CHAT, 100);
+	const paste = splitPaste("expiry");
+	const first = textUpdate(1, paste.parts[0]!, OWNER, CHAT, 100);
 	await bridge.ingestBatch([first]);
-	now = 3_000;
+	now = 2_000;
 	await bridge.ingestBatch([first]);
 	assert.equal(bridge.nextBatchReadyDelayMs, 2_000);
-	now = 5_000;
-	await bridge.ingestBatch([textUpdate(2, "after expiry", OWNER, CHAT, 100)]);
-	const dispatched = await bridge.dispatchNext("session", () => undefined);
-	assert.equal(dispatched?.text, "first");
-	assert.equal(bridge.nextBatchReadyDelayMs, 4_000);
-});
-
-test("different-date arrival immediately closes the prior batch and queues a new batch in order", async () => {
-	let now = 1_000;
-	const journal = new MemoryJournal();
-	const bridge = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => now });
-	await bridge.initialize();
-	await bridge.ingestBatch([textUpdate(1, "first", OWNER, CHAT, 100)]);
-	now = 3_100;
-	await bridge.ingestBatch([textUpdate(2, "separate", OWNER, CHAT, 102)]);
-	const first = await bridge.dispatchNext("session", () => undefined);
-	assert.equal(first?.text, "first");
-	assert.deepEqual(first?.messageIds, [10]);
-	assert.equal(bridge.nextBatchReadyDelayMs, 4_000);
-	const created = journal.records.filter((record) => record.type === "inbound_batch" && record.revision === 1);
-	assert.deepEqual(created.map((record) => record.text), ["first", "separate"]);
-});
-
-test("post-maintenance rearm gives the full window and an unrelated call does not move it", async () => {
-	let now = 1_000;
-	const journal = new MemoryJournal();
-	const bridge = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => now });
-	await bridge.initialize();
-	const created = await bridge.ingestBatch([textUpdate(1, "first", OWNER, CHAT, 100)]);
-	now = 3_640;
-	await bridge.rearmQuietDeadline(created.touchedBatchIds);
-	assert.equal(bridge.nextBatchReadyDelayMs, 4_000);
-	const readyAt = journal.records.filter((record) => record.type === "inbound_batch").at(-1);
-	assert.equal(readyAt && "readyAt" in readyAt ? readyAt.readyAt : undefined, new Date(7_640).toISOString());
-	await bridge.rearmQuietDeadline([]);
 	now = 4_000;
-	await bridge.ingestBatch([textUpdate(2, "intruder", 8, CHAT, 100)]);
-	await bridge.rearmQuietDeadline([]);
-	assert.equal(bridge.nextBatchReadyDelayMs, 3_640);
-	now = 7_640;
-	assert.equal((await bridge.dispatchNext("session", () => undefined))?.text, "first");
-	const dispatched = journal.records.filter((record) => record.type === "inbound_batch").at(-1)?.batchId;
-	await bridge.rearmQuietDeadline(dispatched ? [dispatched] : []);
-	assert.equal(journal.records.filter((record) => record.type === "inbound_batch").at(-1)?.state, "dispatching");
+	await bridge.ingestBatch([textUpdate(2, paste.parts[1]!, OWNER, CHAT, 100)]);
+	const dispatched = await bridge.dispatchNext("session", () => undefined);
+	assert.equal(dispatched?.text, paste.parts[0]);
+	assert.equal(bridge.nextBatchReadyDelayMs, 3_000);
 });
 
-test("a restarted bridge honors the revised deadline and does not reopen dispatched history", async () => {
+test("a valid short continuation at 2999ms joins despite a three-second Telegram date gap", async () => {
+ let now = 1_000;
+ const bridge = new TelegramOwnerBridge(new MemoryJournal(), OWNER, CHAT, { now: () => now });
+ await bridge.initialize();
+ const paste = splitPaste("dates", 2, "short");
+ await bridge.ingestBatch([textUpdate(1, paste.parts[0]!, OWNER, CHAT, 100)]);
+ now = 3_999;
+ await bridge.ingestBatch([textUpdate(2, paste.parts[1]!, OWNER, CHAT, 103)]);
+ assert.equal((await bridge.dispatchNext("session", () => undefined))?.text, paste.text);
+});
+
+test("a restarted bridge honors the persisted deadline and does not reopen dispatched history", async () => {
 	let now = 1_000;
 	const journal = new MemoryJournal();
 	const first = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => now });
 	await first.initialize();
-	const created = await first.ingestBatch([textUpdate(1, "first", OWNER, CHAT, 100)]);
+	const firstText = longText("first");
+	await first.ingestBatch([textUpdate(1, firstText, OWNER, CHAT, 100)]);
 	now = 2_000;
-	await first.rearmQuietDeadline(created.touchedBatchIds);
 	const restarted = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => now });
 	await restarted.initialize();
-	assert.equal(restarted.nextBatchReadyDelayMs, 4_000);
-	now = 5_999;
+	assert.equal(restarted.nextBatchReadyDelayMs, 2_000);
+	now = 3_999;
 	assert.equal(await restarted.dispatchNext("session", () => undefined), undefined);
-	now = 6_000;
+	now = 4_000;
 	const job = await restarted.dispatchNext("session", () => undefined);
-	assert.equal(job?.text, "first");
+	assert.equal(job?.text, firstText);
 	const again = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => now });
 	await again.initialize();
 	assert.equal(again.queueDepth, 0);
@@ -960,7 +941,7 @@ test("a restarted bridge honors the revised deadline and does not reopen dispatc
 	assert.equal(latest.some((record) => record.state === "open"), false);
 });
 
-test("6340ms of awaited poll maintenance does not split an already available same-date fragment", async (t) => {
+test("a second poll after the fixed deadline cannot reopen the previous batch", async (t) => {
 	const base = Date.parse("2026-01-01T12:00:00.000Z");
 	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: base });
 	const journal = new MemoryJournal();
@@ -974,7 +955,8 @@ test("6340ms of awaited poll maintenance does not split an already available sam
 		}
 	};
 	const date = base / 1000;
-	const pending = [textUpdate(1, "fragment one", OWNER, CHAT, date), textUpdate(2, "fragment two", OWNER, CHAT, date)];
+	const paste = splitPaste("maintenance");
+	const pending = [textUpdate(1, paste.parts[0]!, OWNER, CHAT, date), textUpdate(2, paste.parts[1]!, OWNER, CHAT, date)];
 	let polls = 0;
 	let completeSecondBatch: () => void = () => undefined;
 	const secondBatchComplete = new Promise<void>((resolve) => { completeSecondBatch = resolve; });
@@ -1011,13 +993,12 @@ test("6340ms of awaited poll maintenance does not split an already available sam
 	assert.equal(pending.length, 0);
 	assert.ok(polls >= 2);
 	const latest = [...new Map(journal.records.filter((record) => record.type === "inbound_batch").map((record) => [record.batchId, record])).values()];
-	assert.equal(latest.length, 1);
-	assert.deepEqual(latest[0]?.messageIds, [10, 20]);
-	assert.equal(latest[0]?.state, "open");
-	assert.equal(Date.parse(latest[0]?.readyAt ?? ""), base + 6_340 + 4_000);
+	assert.deepEqual(latest.map(batch => batch.messageIds), [[10], [20]]);
+	assert.equal(Date.parse(latest[0]?.readyAt ?? ""), base + 3_000);
+	assert.equal(Date.parse(latest[1]?.readyAt ?? ""), base + 6_340 + 3_000);
 });
 
-test("a queued-notice send does not consume the quiet window before the next poll", async (t) => {
+test("a queued-notice send does not extend the fixed deadline", async (t) => {
 	const base = 1_700_000_000_000;
 	t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: base });
 	const journal = new MemoryJournal([updateRecord("waiting", 1)]);
@@ -1040,10 +1021,10 @@ test("a queued-notice send does not consume the quiet window before the next pol
 	const ctx = { isIdle: () => false, sessionManager: { getSessionId: () => "session-notice" }, ui: { setStatus: () => undefined, notify: () => undefined } } as unknown as ExtensionContext;
 	t.after(async () => { for (const handler of handlers.get("session_shutdown") ?? []) await handler({ type: "session_shutdown", reason: "test" }, ctx); });
 	for (const handler of handlers.get("session_start") ?? []) await handler({ type: "session_start", reason: "startup" }, ctx);
-	await onBatch?.([textUpdate(2, "fragment", OWNER, CHAT, 100)]);
+	await onBatch?.([textUpdate(2, longText("fragment"), OWNER, CHAT, 100)]);
 	const latest = journal.records.filter((record) => record.type === "inbound_batch").at(-1);
 	assert.equal(latest?.state, "open");
-	assert.equal(Date.parse(latest && "readyAt" in latest ? latest.readyAt : ""), base + 5_000 + 4_000);
+	assert.equal(Date.parse(latest && "readyAt" in latest ? latest.readyAt : ""), base + 3_000);
 });
 
 test("quiet scheduling ignores historical open revisions after a batch is sealed", async () => {
@@ -1077,13 +1058,14 @@ test("commands and photos never join inbound text batches", async () => {
 	const journal = new MemoryJournal();
 	const bridge = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => now });
 	await bridge.initialize();
-	await bridge.ingestBatch([textUpdate(1, "first"), textUpdate(2, "/help"), {
+	const firstText = longText("first"), lastText = longText("last");
+	await bridge.ingestBatch([textUpdate(1, firstText), textUpdate(2, "/help"), {
 		update_id: 3,
 		message: { message_id: 30, caption: "caption", photo: [{ file_id: "photo" }], chat: { id: CHAT, type: "private" }, from: { id: OWNER } },
-	}, textUpdate(4, "last")]);
+	}, textUpdate(4, lastText)]);
 	const batches = journal.records.filter((record) => record.type === "inbound_batch");
 	assert.equal(new Set(batches.map((record) => record.batchId)).size, 2);
-	assert.deepEqual(batches.filter((record) => record.revision === 1).map((record) => record.text), ["first", "last"]);
+	assert.deepEqual(batches.filter((record) => record.revision === 1).map((record) => record.text), [firstText, lastText]);
 	assert.equal(recover(journal.records, now).pendingCommands.length, 1);
 	assert.equal(recover(journal.records, now).queued.some((job) => job.images.length > 0), true);
 });
@@ -1104,4 +1086,142 @@ test('activity recovery scopes same-numbered old group and new private notices t
 test("plain-text splitter never exceeds its configured boundary", () => {
 	assert.deepEqual(splitPlainText("short", 10), ["short"]);
 	assert.ok(splitPlainText("a".repeat(31), 10).every((chunk) => chunk.length <= 10));
+});
+
+function formattedUpdate(updateId: number, message: TelegramText, telegramDate?: number): TelegramUpdate {
+	return { update_id: updateId, message: { message_id: updateId * 10, text: message.text, entities: message.entities, date: telegramDate, chat: { id: CHAT, type: "private" }, from: { id: OWNER } } };
+}
+
+test("short messages dispatch immediately without opening a batch", async () => {
+	const now = 1_000;
+	const journal = new MemoryJournal();
+	const bridge = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => now });
+	await bridge.initialize();
+	await bridge.ingestBatch([textUpdate(1, "hi", OWNER, CHAT, 100)]);
+	assert.equal(bridge.nextBatchReadyDelayMs, undefined);
+	assert.equal(bridge.queueDepth, 1);
+	assert.equal(journal.records.some((record) => record.type === "inbound_batch"), false);
+	let injected = "";
+	const job = await bridge.dispatchNext("session", (text) => { injected = text; });
+	assert.equal(job?.batchId, undefined);
+	assert.match(injected, /^\[telegram-job:[0-9a-f-]{36}\]\nhi$/);
+});
+
+test("1,500 emoji are measured in code points and dispatch immediately", async () => {
+	const journal = new MemoryJournal();
+	const bridge = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => 1_000 });
+	await bridge.initialize();
+	const emoji = "🦊".repeat(1_500);
+	await bridge.ingestBatch([textUpdate(1, emoji, OWNER, CHAT, 100)]);
+	assert.equal(bridge.nextBatchReadyDelayMs, undefined);
+	assert.equal((await bridge.dispatchNext("session", () => undefined))?.text, emoji);
+});
+
+test("a short unrelated message closes an open batch and both dispatch in order", async () => {
+	let now = 1_000;
+	const journal = new MemoryJournal();
+	const bridge = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => now });
+	await bridge.initialize();
+	const long = longText("long first");
+	await bridge.ingestBatch([textUpdate(1, long, OWNER, CHAT, 100)]);
+	now = 1_200;
+	await bridge.ingestBatch([textUpdate(2, "hi", OWNER, CHAT, 100)]);
+	assert.equal(bridge.nextBatchReadyDelayMs, undefined);
+	assert.deepEqual(recover(journal.records, now).queued.map((job) => job.text), [long, "hi"]);
+});
+
+test("a three-part paste with cross-second dates reassembles and resets the fixed deadline for each long part", async () => {
+	let now = 1_000;
+	const journal = new MemoryJournal();
+	const bridge = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => now });
+	await bridge.initialize();
+	const paste = splitPaste("three", 3);
+	await bridge.ingestBatch([textUpdate(1, paste.parts[0]!, OWNER, CHAT, 100)]);
+	now = 1_500;
+	await bridge.ingestBatch([textUpdate(2, paste.parts[1]!, OWNER, CHAT, 101)]);
+	now = 2_200;
+	await bridge.ingestBatch([textUpdate(3, paste.parts[2]!, OWNER, CHAT, 103)]);
+	// The third long part resets the deadline.
+	assert.equal(bridge.nextBatchReadyDelayMs, 3_000);
+	now = 5_199;
+	assert.equal(await bridge.dispatchNext("session", () => undefined), undefined);
+	now = 5_200;
+	const job = await bridge.dispatchNext("session", () => undefined);
+	assert.equal(job?.text, paste.text);
+	assert.deepEqual(job?.messageIds, [10, 20, 30]);
+});
+
+test("two unrelated long messages sent together are not merged", async () => {
+	let now = 1_000;
+	const journal = new MemoryJournal();
+	const bridge = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => now });
+	await bridge.initialize();
+	const first = paragraphText("first message"), second = paragraphText("second message");
+	await bridge.ingestBatch([textUpdate(1, first, OWNER, CHAT, 100), textUpdate(2, second, OWNER, CHAT, 100)]);
+	now = 10_000;
+	assert.deepEqual(recover(journal.records, now).queued.map((job) => job.text), [first, second]);
+});
+
+test("Premium 8192-code-point parts reassemble", async () => {
+	let now = 1_000;
+	const journal = new MemoryJournal();
+	const bridge = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => now });
+	await bridge.initialize();
+	const paste = splitPaste("premium", 2, "short", 8192);
+	assert.ok(paste.parts[0]!.length > 4096);
+	await bridge.ingestBatch([textUpdate(1, paste.parts[0]!, OWNER, CHAT, 100), textUpdate(2, paste.parts[1]!, OWNER, CHAT, 100)]);
+	assert.equal(bridge.nextBatchReadyDelayMs, undefined);
+	assert.equal((await bridge.dispatchNext("session", () => undefined))?.text, paste.text);
+});
+
+test("a code block and quote cut across parts reach the agent as Markdown while the journal keeps the raw text", async () => {
+	let now = 1_000;
+	const journal = new MemoryJournal();
+	const bridge = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => now });
+	await bridge.initialize();
+	let text = ""; const entities: TelegramText["entities"] = [];
+	const add = (s: string, type?: string, language?: string) => { if (type) entities.push({ type, offset: text.length, length: s.length, ...(language ? { language } : {}) }); text += s; };
+	add(longText("intro").slice(0, 600) + "\nHere is the config:\n");
+	add(Array.from({ length: 150 }, (_, i) => `  "key_${i}": { "value": ${i}, "enabled": true },`).join("\n"), "pre", "json");
+	add("\n");
+	add(Array.from({ length: 40 }, (_, i) => `Quoted line ${i} about the 🦊 config.`).join("\n"), "blockquote");
+	add("\nThe end.");
+	const original = { text, entities };
+	const parts = splitFormatted(original);
+	assert.ok(parts.length >= 2);
+	await bridge.ingestBatch(parts.map((part, index) => formattedUpdate(index + 1, part, 100)));
+	now = 10_000;
+	const job = await bridge.dispatchNext("session", () => undefined);
+	assert.equal(job?.text, telegramEntitiesToMarkdown(original));
+	assert.equal(job?.text.match(/^```json$/gm)?.length, 1);
+	assert.ok(job?.text.includes("> Quoted line 39 about the 🦊 config."));
+	const batch = journal.records.filter((record) => record.type === "inbound_batch").at(-1);
+	assert.equal(batch?.type === "inbound_batch" ? batch.text : undefined, text);
+});
+
+test("formatting of a single message is rendered as Markdown, but commands are not", async () => {
+	const journal = new MemoryJournal();
+	const bridge = new TelegramOwnerBridge(journal, OWNER, CHAT, { now: () => 1_000, inboundQuietWindowMs: 0 });
+	await bridge.initialize();
+	const message = { text: "  Run this:\nnpm test  ", entities: [{ type: "bold", offset: 2, length: 3 }, { type: "pre", offset: 12, length: 8, language: "sh" }] };
+	await bridge.ingestBatch([formattedUpdate(1, message, 100)]);
+	assert.equal((await bridge.dispatchNext("session", () => undefined))?.text, "**Run** this:\n```sh\nnpm test\n```");
+});
+
+test("batch records accept Desktop joiners and reject any other separator", () => {
+	const segment = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
+	const base: Extract<JournalRecord, { type: "inbound_batch" }> = { type: "inbound_batch", schemaVersion: 1, batchId: "00000000-0000-4000-8000-000000000001", revision: 1, state: "sealed", openedAt: "2026-01-01T00:00:00.000Z", readyAt: "2026-01-01T00:00:00.500Z", memberJobIds: ["member-1", "member-2"], messageIds: [10, 20], segmentSha256: [segment("first"), segment("last")], boundaries: [{ start: 0, end: 5 }, { start: 6, end: 10 }], text: "first last", finalMessageId: 20 };
+	assert.equal(recover([updateRecord("member-1", 1), updateRecord("member-2", 2), base]).queued.length, 1);
+	assert.equal(recover([updateRecord("member-1", 1), updateRecord("member-2", 2), { ...base, text: "firstlast", boundaries: [{ start: 0, end: 5 }, { start: 5, end: 9 }] }]).queued.length, 1);
+	assert.throws(() => recover([updateRecord("member-1", 1), updateRecord("member-2", 2), { ...base, text: "first-last" }]), StateCorruptionError);
+});
+
+ test("the private threshold counts code points and ignores a nonzero group window", async () => {
+ const bridge = new TelegramOwnerBridge(new MemoryJournal(), OWNER, CHAT, { now: () => 1000, inboundQuietWindowMs: 750 });
+ await bridge.initialize();
+ const short = "😀".repeat(1984);
+ await bridge.ingestBatch([textUpdate(1, short)]);
+ assert.equal((await bridge.dispatchNext("session", () => undefined))?.text, short);
+ await bridge.ingestBatch([textUpdate(2, short + "a")]);
+ assert.equal(bridge.nextBatchReadyDelayMs, 3000);
 });
