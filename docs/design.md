@@ -229,7 +229,10 @@ admission; discovery is limited to the supplied session input set. Existing
 hashed speaker controls remain supported through explicit paths. Dry-run and
 commit refuse unresolved placeholders with file/entry diagnostics, then validate
 source manifests, speaker maps, Pi boundary anchors and explicit admitted
-sessions. Dry-run binds a content-free checkpoint
+sessions. Journal-backed prompt correlation requires the same session and an exact
+match to either the dispatch-rendered prompt (including split-part formatting)
+or the recorded plain prompt used by earlier live sessions. The saved Pi Markdown
+is retained. Dry-run binds a content-free checkpoint
 to exact inputs. Commit requires that plan, protected output and atomic idempotent
 publication. Unsupported markup, changed source, corrupt state or cancellation
 fails explicitly. Source files, session JSONL and journals are not indexed.
