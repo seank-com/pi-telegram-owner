@@ -31,6 +31,24 @@ test("an owner message sets only the owner timestamp", async () => {
 	assert.deepEqual(bridge.ownerActivity, { lastOwnerMessageAt: new Date(NOW).toISOString(), lastAgentMessageAt: null });
 });
 
+test("an ordinary command does not set the owner timestamp", async () => {
+	const bridge = new TelegramOwnerBridge(new MemoryJournal(), OWNER, CHAT, { inboundQuietWindowMs: 0, now: () => NOW });
+	await bridge.initialize();
+	await bridge.ingestBatch([ownerText(1, "/new", NOW / 1000), ownerText(2, "/nope", NOW / 1000 + 1)]);
+	assert.deepEqual(bridge.ownerActivity, NONE);
+	await bridge.ingestBatch([ownerText(3, "still here", NOW / 1000 + 2)]);
+	assert.deepEqual(bridge.ownerActivity, { lastOwnerMessageAt: new Date(NOW + 2000).toISOString(), lastAgentMessageAt: null });
+});
+
+test("a command reply sets only the agent timestamp", () => {
+	const sent = new Date(NOW).toISOString();
+	const records: JournalRecord[] = [
+		{ type: "update", schemaVersion: 2, updateId: 3, disposition: "accepted", timestamp: sent, jobId: "cmd", chatId: CHAT, telegramDate: NOW / 1000, text: "/new", command: "new" },
+		{ type: "reply_sent", jobId: "cmd", messageIds: ["9"], timestamp: sent },
+	];
+	assert.deepEqual(privateOwnerActivity(records, CHAT), { lastOwnerMessageAt: null, lastAgentMessageAt: sent });
+});
+
 test("group traffic and an unsent reply do not set either timestamp", () => {
 	const records: JournalRecord[] = [
 		{ type: "update", schemaVersion: 2, updateId: 2, disposition: "group", timestamp: new Date(NOW).toISOString(), group: { kind: "foreign-chat", chatId: -100, chatType: "supergroup" } },

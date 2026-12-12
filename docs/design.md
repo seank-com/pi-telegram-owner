@@ -1015,8 +1015,10 @@ the private chat while delivery keeps retrying.
   a window supplies its own. No message text is included. This is not a busy
   flag and not a mail schedule.
 
-  `lastOwnerMessageAt` is the latest accepted update in the configured private
-  chat. When that update has a Telegram message date, the timestamp is that
+  `lastOwnerMessageAt` is the latest accepted conversational update in the
+  configured private chat. An ordinary command, known or unknown, does not
+  count. Local selector updates are journaled as local and do not count.
+  When the counted update has a Telegram message date, the timestamp is that
   date; otherwise it is the journal time. A queue instruction is not an owner
   message. Group messages do not count.
 

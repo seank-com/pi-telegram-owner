@@ -336,7 +336,7 @@ export interface OwnerActivity {
 	lastAgentMessageAt: string | null;
 }
 
-/** Private-owner recency facts. The caller chooses any window. Group traffic does not count. */
+/** Private-owner recency facts. The caller chooses any window. Group traffic and ordinary commands do not count as owner messages. */
 export function privateOwnerActivity(records: readonly JournalRecord[], privateChatId: number): OwnerActivity {
 	const privateJobs = new Set<string>();
 	let lastOwner = Number.NEGATIVE_INFINITY;
@@ -349,7 +349,7 @@ export function privateOwnerActivity(records: readonly JournalRecord[], privateC
 	for (const record of records) {
 		if (record.type === "update" && record.disposition === "accepted" && record.chatId === privateChatId) {
 			if (record.jobId) privateJobs.add(record.jobId);
-			consider("owner", record.telegramDate !== undefined ? record.telegramDate * 1000 : Date.parse(record.timestamp));
+			if (!record.command) consider("owner", record.telegramDate !== undefined ? record.telegramDate * 1000 : Date.parse(record.timestamp));
 		} else if (record.type === "work_item" && record.reply.kind === "private") privateJobs.add(record.itemId);
 	}
 	for (const record of records) {
