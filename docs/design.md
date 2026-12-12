@@ -1016,18 +1016,23 @@ the private chat while delivery keeps retrying.
   flag and not a mail schedule.
 
   `lastOwnerMessageAt` is the latest accepted conversational update in the
-  configured private chat. An ordinary command, known or unknown, does not
-  count. Local selector updates are journaled as local and do not count.
-  When the counted update has a Telegram message date, the timestamp is that
-  date; otherwise it is the journal time. A queue instruction is not an owner
+  configured private chat. A command does not count. That includes every
+  current ordinary command, `/model`, `/thinking`, an unknown slash command,
+  and a command added later: ordinary and unknown commands are accepted with
+  a command field, and local selectors are journaled as local. When the
+  counted update has a Telegram message date, the timestamp is that date;
+  otherwise it is the journal time. A queue instruction is not an owner
   message. Group messages do not count.
 
-  `lastAgentMessageAt` is the latest private reply Telegram accepted, including
-  one chunk of a split reply and a plain send. The job is a private-chat update
-  or a work item whose reply destination is private. A reply that produced no
-  message ID does not count, and neither does a group reply or peer traffic.
-  The timestamp is the time that send was recorded. An accepted private send
-  with no counted owner message sets only `lastAgentMessageAt`.
+  `lastAgentMessageAt` is the latest private conversational reply Telegram
+  accepted, including one chunk of a split reply and a plain send. The job is
+  an accepted private conversational update, its inbound batch, or a work item
+  whose reply destination is private. A command reply does not count. An
+  automatic compaction notice and an ephemeral activity or tool-intent message
+  are not replies and do not count. A reply that produced no message ID does
+  not count, and neither does a group reply or peer traffic. The timestamp is
+  the time that send was recorded. A conversational private send with no
+  counted owner message sets only `lastAgentMessageAt`.
 
   If this handler answers while the transport bridge is absent, both fields are
   null. Two nulls do not prove that transport is healthy.

@@ -336,9 +336,9 @@ export interface OwnerActivity {
 	lastAgentMessageAt: string | null;
 }
 
-/** Private-owner recency facts. The caller chooses any window. Group traffic and ordinary commands do not count as owner messages. */
+/** Private-owner recency facts. The caller chooses any window. Commands, command replies, compaction notices, and ephemeral activity do not count. */
 export function privateOwnerActivity(records: readonly JournalRecord[], privateChatId: number): OwnerActivity {
-	const privateJobs = new Set<string>();
+	const conversationalJobs = new Set<string>();
 	let lastOwner = Number.NEGATIVE_INFINITY;
 	let lastAgent = Number.NEGATIVE_INFINITY;
 	const consider = (side: "owner" | "agent", at: number) => {
@@ -347,17 +347,20 @@ export function privateOwnerActivity(records: readonly JournalRecord[], privateC
 		else lastAgent = Math.max(lastAgent, at);
 	};
 	for (const record of records) {
-		if (record.type === "update" && record.disposition === "accepted" && record.chatId === privateChatId) {
-			if (record.jobId) privateJobs.add(record.jobId);
-			if (!record.command) consider("owner", record.telegramDate !== undefined ? record.telegramDate * 1000 : Date.parse(record.timestamp));
-		} else if (record.type === "work_item" && record.reply.kind === "private") privateJobs.add(record.itemId);
+		// Any command field covers the current menu and a future slash command. Local selectors never reach this disposition.
+		if (record.type === "update" && record.disposition === "accepted" && record.chatId === privateChatId && !record.command) {
+			if (record.jobId) conversationalJobs.add(record.jobId);
+			consider("owner", record.telegramDate !== undefined ? record.telegramDate * 1000 : Date.parse(record.timestamp));
+		} else if (record.type === "work_item" && record.reply.kind === "private") conversationalJobs.add(record.itemId);
 	}
 	for (const record of records) {
-		if (record.type === "inbound_batch" && record.memberJobIds.some((id) => privateJobs.has(id))) privateJobs.add(record.batchId);
+		if (record.type === "inbound_batch" && record.memberJobIds.some((id) => conversationalJobs.has(id))) conversationalJobs.add(record.batchId);
 	}
 	for (const record of records) {
-		if (record.type === "reply_chunk_sent" && privateJobs.has(record.jobId)) consider("agent", Date.parse(record.timestamp));
-		else if (record.type === "reply_sent" && privateJobs.has(record.jobId)) {
+		// Activity and phase notices, including compaction and tool intents, are not replies.
+		if (record.type === "activity_started" || record.type === "activity_cleared") continue;
+		if (record.type === "reply_chunk_sent" && conversationalJobs.has(record.jobId)) consider("agent", Date.parse(record.timestamp));
+		else if (record.type === "reply_sent" && conversationalJobs.has(record.jobId)) {
 			if ("messageIds" in record && record.messageIds.length === 0) continue;
 			if (record.timestamp) consider("agent", Date.parse(record.timestamp));
 		}
