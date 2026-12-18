@@ -1,3 +1,4 @@
+import { compactRecords, replaceJournal, type Checkpoint } from "./retention.ts";
 import { taskResultContext, validObligation, validateTaskRecords, type Disposition, type GroupWork, type Obligation, type TaskRecord } from "./work.ts";
 import { mkdir, open, readFile, truncate } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -211,13 +212,14 @@ export interface WorkItem {
 }
 
 /** Why a turn ended without a usable final reply. */
-export type TurnFailureCode = "LENGTH" | "ABORTED" | "MODEL_ERROR" | "NO_REPLY";
+export type TurnFailureCode = "LENGTH" | "ABORTED" | "MODEL_ERROR" | "NO_REPLY" | "GROUP_MENTION";
 
 const TURN_FAILURE_TEXT: Record<TurnFailureCode, string> = {
 	LENGTH: "the reply was cut off by the model's length limit",
 	ABORTED: "the turn was stopped before it finished",
 	MODEL_ERROR: "the model request failed",
 	NO_REPLY: "the model produced no reply",
+	GROUP_MENTION: "a group answer mentioned a peer without a request",
 };
 
 export function turnFailureNotice(code: TurnFailureCode): string {
@@ -233,6 +235,7 @@ export interface TurnOutcome {
 }
 
 export type JournalRecord =
+	| Checkpoint
 	| TaskRecord
 	| SelectorRecord
 	| ({ type: "work_item"; schemaVersion: 1 } & WorkItem)
@@ -279,7 +282,7 @@ export type JournalRecord =
 	| { type: "activity_started"; jobId: string; messageId: string; destination?: "private" | "group" }
 	| { type: "activity_cleared"; jobId: string; messageId: string; destination?: "private" | "group" }
 	| { type: "interrupted"; jobId: string; reason: string }
-	| { type: "work_skipped"; jobId: string; reason: "higher-priority"; timestamp: string };
+	| { type: "work_skipped"; jobId: string; reason: "higher-priority" | "expired"; timestamp: string };
 
 export interface Job {
 	jobId: string;
@@ -347,6 +350,10 @@ export function privateOwnerActivity(records: readonly JournalRecord[], privateC
 		else lastAgent = Math.max(lastAgent, at);
 	};
 	for (const record of records) {
+		if (record.type === "retention_checkpoint") {
+			if (record.activity.lastOwnerMessageAt) consider("owner", Date.parse(record.activity.lastOwnerMessageAt));
+			if (record.activity.lastAgentMessageAt) consider("agent", Date.parse(record.activity.lastAgentMessageAt));
+		}
 		// Any command field covers the current menu and a future slash command. Local selectors never reach this disposition.
 		if (record.type === "update" && record.disposition === "accepted" && record.chatId === privateChatId && !record.command) {
 			if (record.jobId) conversationalJobs.add(record.jobId);
@@ -370,6 +377,7 @@ export function privateOwnerActivity(records: readonly JournalRecord[], privateC
 }
 
 export interface TelegramBridgeOptions {
+	groupReplyError?: (text: string) => string | undefined;
 	/** Runtime-selected; false retains exact plain-v1 delivery. */
 	formattedDelivery?: boolean;
 	/** Group quiet window; zero in bridge fixtures disables private collection. */
@@ -390,6 +398,7 @@ export interface Recovery {
 }
 
 export interface Journal {
+	replace?(records: JournalRecord[]): Promise<void>;
 	load(): Promise<JournalRecord[]>;
 	append(record: JournalRecord): Promise<void>;
 }
@@ -565,6 +574,7 @@ function imageFromMessage(message: NonNullable<TelegramUpdate["message"]>): Tele
 }
 
 export class JsonlJournal implements Journal {
+	replace(rows: JournalRecord[]): Promise<void> { return replaceJournal(this.path, rows); }
 	readonly path: string;
 	constructor(path: string) {
 		this.path = path;
@@ -607,6 +617,7 @@ export class JsonlJournal implements Journal {
 }
 
 export class MemoryJournal implements Journal {
+	async replace(rows: JournalRecord[]): Promise<void> { this.records = [...rows]; }
 	records: JournalRecord[];
 	constructor(records: JournalRecord[] = []) {
 		this.records = records;
@@ -634,21 +645,31 @@ function validateBatch(record: Extract<JournalRecord, { type: "inbound_batch" }>
 	if (cursor !== record.text.length) throw new StateCorruptionError("Inbound batch boundaries are invalid");
 }
 
-function activityDestination(records: readonly JournalRecord[], record: { jobId: string; destination?: 'private' | 'group' }): 'private' | 'group' {
+function activityTargets(records: readonly JournalRecord[]): ReadonlyMap<string, 'private' | 'group'> {
+	const targets = new Map<string, 'private' | 'group'>();
+	for (const record of records) {
+		if (record.type === 'work_item' && !targets.has(record.itemId)) {
+			targets.set(record.itemId, record.reply.kind === 'group' ? 'group' : 'private');
+		}
+	}
+	return targets;
+}
+
+function activityDestination(targets: ReadonlyMap<string, 'private' | 'group'>, record: { jobId: string; destination?: 'private' | 'group' }): 'private' | 'group' {
 	if (record.destination !== undefined) {
 		if (record.destination !== 'private' && record.destination !== 'group') throw new StateCorruptionError('Activity destination is invalid');
 		return record.destination;
 	}
 	// Before private-only activity, transient messages followed the reply target.
-	const item=records.find(r=>r.type==='work_item'&&r.itemId===record.jobId);
-	return item?.type==='work_item'&&item.reply.kind==='group'?'group':'private';
+	return targets.get(record.jobId) ?? 'private';
 }
-function activityKey(records: readonly JournalRecord[], record: { jobId: string; messageId: string; destination?: 'private' | 'group' }): string {
-	return `${record.jobId}:${activityDestination(records,record)}:${record.messageId}`;
+function activityKey(targets: ReadonlyMap<string, 'private' | 'group'>, record: { jobId: string; messageId: string; destination?: 'private' | 'group' }): string {
+	return `${record.jobId}:${activityDestination(targets, record)}:${record.messageId}`;
 }
 
 export function recover(records: JournalRecord[], now = Date.now()): Recovery {
 	validateTaskRecords(records);
+	const targets = activityTargets(records);
 	const updates: Job[] = [];
 	const updateRecords = new Map<string, UpdateRecord>();
 	const capturedInboundJobs = new Set(records.filter((record): record is Extract<JournalRecord, { type: "media_captured" }> => record.type === "media_captured" && record.direction === "in").map((record) => record.jobId));
@@ -664,7 +685,15 @@ export function recover(records: JournalRecord[], now = Date.now()): Recovery {
 	const finished = new Set(records.filter(r => r.type === 'turn_finished').map(r => (r as Extract<TaskRecord,{type:'turn_finished'}>).jobId));
 	const skipped = new Set(records.filter((record): record is Extract<JournalRecord, { type: "work_skipped" }> => record.type === "work_skipped").map((record) => record.jobId));
 	let cursor: number | undefined;
+	let checkpointSeen = false;
 	for (const [order, record] of records.entries()) {
+		if (record.type === "retention_checkpoint") {
+			if (checkpointSeen || record.version !== 1 || (record.cursor !== undefined && !Number.isSafeInteger(record.cursor)) || !Array.isArray(record.itemIds) || !Array.isArray(record.updateIds) ||
+				!Array.isArray(record.closedRequests) || !Array.isArray(record.resultIds) || !record.activity)
+				throw new StateCorruptionError("Invalid retention checkpoint");
+			checkpointSeen = true;
+			cursor = record.cursor;
+		}
 		if (record.type === "work_item") {
 			validateWorkItem(record);
 			const { type: _type, schemaVersion: _schemaVersion, ...item } = record;
@@ -707,8 +736,8 @@ export function recover(records: JournalRecord[], now = Date.now()): Recovery {
 		else if (record.type === "command_started") commandsStarted.add(record.jobId);
 		else if (record.type === "reply_ready") ready.set(record.jobId, record.text);
 		else if (record.type === "reply_sent") sent.add(record.jobId);
-		else if (record.type === "activity_started") activities.set(activityKey(records,record), record);
-		else if (record.type === "activity_cleared") activities.delete(activityKey(records,record));
+		else if (record.type === "activity_started") activities.set(activityKey(targets, record), record);
+		else if (record.type === "activity_cleared") activities.delete(activityKey(targets, record));
 		else if (record.type === "interrupted") interrupted.add(record.jobId);
 	}
 	const memberJobIds = new Set([...batches.values()].flatMap((batch) => batch.memberJobIds));
@@ -760,6 +789,15 @@ export function splitPlainText(text: string, limit = 4_000): string[] {
 
 export class TelegramOwnerBridge {
 	private records: JournalRecord[] = [];
+	private retiredUpdates = new Set<number>();
+	private retiredItems = new Set<string>();
+
+	private installRecords(rows: JournalRecord[]): void {
+		const checkpoint = rows.find(r => r.type === "retention_checkpoint");
+		this.retiredUpdates = new Set(checkpoint?.updateIds);
+		this.retiredItems = new Set(checkpoint?.itemIds);
+		this.records = rows;
+	}
 	private active?: Job;
 	private dispatchConfirmed = false;
 	private sawOwnInput = false;
@@ -773,6 +811,7 @@ export class TelegramOwnerBridge {
 	private readonly ownerUserId: number;
 	private readonly privateChatId: number;
 	private readonly formattedDelivery: boolean;
+	private readonly groupReplyError?: TelegramBridgeOptions['groupReplyError'];
 	private readonly inboundQuietWindowMs: number;
 	private readonly groupChatId?: number;
 	private readonly now: () => number;
@@ -786,6 +825,7 @@ export class TelegramOwnerBridge {
 		if (!Number.isSafeInteger(this.inboundQuietWindowMs) || (this.inboundQuietWindowMs !== 0 && this.inboundQuietWindowMs < MIN_INBOUND_QUIET_WINDOW_MS) || this.inboundQuietWindowMs > MAX_INBOUND_QUIET_WINDOW_MS) throw new StateCorruptionError("Inbound quiet window is out of bounds");
 		this.now = options.now ?? Date.now;
 		this.groupChatId = options.groupChatId;
+		this.groupReplyError = options.groupReplyError;
 	}
 
 	/** Group updates in arrival order. */
@@ -842,8 +882,18 @@ export class TelegramOwnerBridge {
 		return this.taskState(input.taskId)?.state !== 'completed';
 	}
 	get taskStatus(): Array<{taskId:string;state:string;disposition?:Disposition;pending:Array<{requestId:string;recipientBotId:number}>}> {
-		const ids=new Set(this.records.filter((r):r is Extract<TaskRecord,{type:'task_state'}>=>r.type==='task_state').map(r=>r.taskId));
-		return [...ids].map(taskId=>({taskId,state:this.taskState(taskId)!.state,disposition:this.taskState(taskId)!.disposition,pending:this.pendingDependencies(taskId)}));
+		const states = new Map<string, Extract<TaskRecord, { type: 'task_state' }>>();
+		const dependencies = new Set<string>();
+		const abandoned = new Set<string>();
+		for (const record of this.records) {
+			if (record.type === 'task_state') states.set(record.taskId, record);
+			if (record.type === 'task_abandoned') abandoned.add(record.taskId);
+			if (record.type === 'task_dependency') dependencies.add(record.taskId);
+		}
+		return [...states.values()].filter(row => !abandoned.has(row.taskId) || row.state === "completed").map(({ taskId, state, disposition }) => ({
+			taskId, state, disposition,
+			pending: dependencies.has(taskId) ? this.pendingDependencies(taskId) : [],
+		}));
 	}
 	continuations(): Array<Omit<WorkItem,'timestamp'>> {
 		return this.taskStatus.filter(t=>t.state==='waiting'&&!this.isTaskAbandoned(t.taskId)&&this.pendingResults(t.taskId).length&&!this.records.some(r=>r.type==='task_output'&&r.taskId===t.taskId&&r.mode==='terminal')).flatMap(t=>{
@@ -885,11 +935,23 @@ export class TelegramOwnerBridge {
 
 	/** Delivery can commit before completion; reconcile that boundary without transport calls. */
 	private async reconcileDeliveredTasks(): Promise<void> {
-		const sent = new Set(this.records.filter(record => record.type === "reply_sent").map(record => record.jobId));
+		const sent = new Set<string>();
+		const completed = new Set<string>();
+		const withResults = new Set<string>();
+		for (const record of this.records) {
+			if (record.type === "reply_sent") sent.add(record.jobId);
+			if (record.type === "task_state" && record.state === "completed") completed.add(record.taskId);
+			if (record.type === "task_result") withResults.add(record.taskId);
+		}
+		// Most historical outputs are already complete and have no child results.
+		// Only revisit tasks with work left at the delivery/completion boundary.
 		for (const record of this.records) {
 			if (record.type !== "task_output" || record.mode !== "terminal" || !sent.has(record.jobId)) continue;
-			await this.setTaskState(record.taskId, "completed", record.disposition);
-			await this.reconcileCompletedResults(record.taskId);
+			if (!completed.has(record.taskId)) {
+				await this.setTaskState(record.taskId, "completed", record.disposition);
+				completed.add(record.taskId);
+			}
+			if (withResults.delete(record.taskId)) await this.reconcileCompletedResults(record.taskId);
 		}
 	}
 
@@ -898,11 +960,13 @@ export class TelegramOwnerBridge {
 	}
 
 	async initialize(): Promise<Recovery> {
-		this.records = await this.journal.load();
-		validateMediaLifecycle(this.records);
-		recover(this.records,this.now());
+		const loaded = await this.journal.load();
+		validateMediaLifecycle(loaded);
+		recover(loaded, this.now());
+		this.installRecords(loaded);
 		await this.reconcileDeliveredTasks();
-		for(const task of this.taskStatus)await this.reconcileCompletedResults(task.taskId);
+		const resultTasks = new Set(this.records.filter(record => record.type === "task_result").map(record => record.taskId));
+		for (const taskId of resultTasks) await this.reconcileCompletedResults(taskId);
 		return recover(this.records,this.now());
 	}
 
@@ -962,6 +1026,9 @@ export class TelegramOwnerBridge {
 		if (existing) {
 			const { type: _type, schemaVersion: _schemaVersion, ...item } = existing;
 			return { item, duplicate: true };
+		}
+		if (this.retiredItems.has(itemId)) {
+			return { item: { ...input, itemId, timestamp: new Date(this.now()).toISOString() }, duplicate: true };
 		}
 		if (input.admission === "idle" && this.hasPendingWork()) throw new IdleAdmissionRefused();
 		const { itemId: _ignored, ...fields } = input;
@@ -1031,6 +1098,32 @@ export class TelegramOwnerBridge {
 
 	appendArchiveRecord(record: Extract<JournalRecord, { type: "projection_needed" | "projection_committed" | "projection_deferred" }>): Promise<void> {
 		return this.append(record);
+	}
+
+	/** Run only between turns. Admission and archive receipts queue behind the snapshot. */
+	compact(): Promise<boolean> {
+		return this.batchWork(() => {
+			const result = this.appendTail.then(async () => {
+				if (this.active || this.stopped || !this.journal.replace) return false;
+				const now = this.now();
+				const before = recover(this.records, now);
+				const rows = compactRecords(this.records, now, before.cursor, this.ownerActivity, before.orphanedActivities);
+				if (!rows) return false;
+				validateMediaLifecycle(rows);
+				const after = recover(rows, now);
+				const deliveries = (state: Recovery) => state.repliesToRetry.map(job => [job.jobId, job.reply]);
+				if (before.cursor !== after.cursor || JSON.stringify(deliveries(before)) !== JSON.stringify(deliveries(after)) ||
+					JSON.stringify(before.orphanedActivities) !== JSON.stringify(after.orphanedActivities) ||
+					JSON.stringify(this.ownerActivity) !== JSON.stringify(privateOwnerActivity(rows, this.privateChatId))) {
+					throw new StateCorruptionError("Journal compaction would lose durable state");
+				}
+				await this.journal.replace(rows);
+				this.installRecords(rows);
+				return true;
+			});
+			this.appendTail = result.then(() => undefined, () => undefined);
+			return result;
+		});
 	}
 
 	private append(record: JournalRecord,guard?:()=>boolean): Promise<void> {
@@ -1126,7 +1219,7 @@ export class TelegramOwnerBridge {
 		const seen = new Set(this.records.filter((r) => r.type === "update").map((r) => r.updateId));
 		let acceptedModelInputCount = 0;
 		for (const update of updates) {
-			if (seen.has(update.update_id)) {
+			if (seen.has(update.update_id) || this.retiredUpdates.has(update.update_id)) {
 				// Even redelivered callback queries need an answer to clear the spinner.
 				if (update.callback_query) await local?.(update);
 				continue;
@@ -1301,10 +1394,11 @@ export class TelegramOwnerBridge {
 	}
 
 	private openActivities(): Array<{ jobId: string; messageId: string; destination: 'private' | 'group' }> {
+		const targets = activityTargets(this.records);
 		const open = new Map<string, { jobId: string; messageId: string; destination: 'private' | 'group' }>();
 		for (const record of this.records) {
-			if (record.type === "activity_started") open.set(activityKey(this.records,record), { jobId: record.jobId, messageId: record.messageId, destination: activityDestination(this.records,record) });
-			else if (record.type === "activity_cleared") open.delete(activityKey(this.records,record));
+			if (record.type === "activity_started") open.set(activityKey(targets, record), { jobId: record.jobId, messageId: record.messageId, destination: activityDestination(targets, record) });
+			else if (record.type === "activity_cleared") open.delete(activityKey(targets, record));
 		}
 		return [...open.values()];
 	}
@@ -1361,7 +1455,7 @@ export class TelegramOwnerBridge {
 	finishedFeedbackJobs(jobIds: Iterable<string>): Set<string> {
 		const terminal = new Set<string>();
 		for (const record of this.records) {
-			if (record.type === "reply_sent" || record.type === "interrupted" || record.type === "turn_finished") terminal.add(record.jobId);
+			if (record.type === "reply_sent" || record.type === "work_skipped" || record.type === "interrupted" || record.type === "turn_finished") terminal.add(record.jobId);
 		}
 		return new Set([...jobIds].filter((id) => terminal.has(id) || this.taskState(this.itemFor(id)?.taskId ?? id)?.state === "completed"));
 	}
@@ -1443,6 +1537,20 @@ export class TelegramOwnerBridge {
 		if (destination?.kind === "group") {
 			const groupSend = route?.(job.item!);
 			if (!groupSend) throw new ReplyDestinationUnavailableError("The group chat is not available for this reply");
+			// Check the entire authored answer before formatting or sending any chunk.
+			// This gate also covers durable replies recovered after a restart.
+			const detail = this.groupReplyError?.(text);
+			if (detail) {
+				const timestamp = new Date(this.now()).toISOString();
+				await this.append({ type: "turn_failed", jobId: job.jobId, code: "GROUP_MENTION", detail, timestamp });
+				const output = this.records.findLast(record => record.type === "task_output" && record.jobId === job.jobId);
+				if (output?.type === "task_output" && output.mode === "terminal") {
+					await this.setTaskState(output.taskId, "completed", "failed");
+				}
+				// The existing no-publication receipt prevents endless delivery retries.
+				await this.append({ type: "reply_sent", jobId: job.jobId, messageIds: [], timestamp });
+				return;
+			}
 			return this.deliverPlan(job, destination.quote ? quotedReplyText(destination.quote, text) : text, groupSend);
 		}
 		return this.deliverPlan(job, text, send);

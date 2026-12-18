@@ -520,8 +520,10 @@ async function buildCandidates(records: readonly JournalRecord[], mediaEvents: r
 	// Journal position orders private jobs (as Telegram update order does) and work items together.
 	const position = new Map<JournalRecord, number>(records.map((record, index) => [record, index]));
 	const logical: Array<{ jobId: string; text: string; legacyText?: string; command?: string; timestamp: string; telegramDate?: number; updateId: number | null; messageId?: number; batch?: Extract<JournalRecord, { type: "inbound_batch" }>; item?: WorkItem; order: number }> = updates.filter((update) => update.command || !batchMembers.has(update.jobId!)).map((update) => { const text = ownerPromptText(update); return { jobId: update.jobId!, text, ...(text !== update.text ? { legacyText: update.text! } : {}), command: update.command, timestamp: update.timestamp, telegramDate: update.telegramDate, updateId: update.updateId, messageId: update.messageId, order: position.get(update)! }; });
+	const updatesById = new Map<string, (typeof updates)[number]>();
+	for (const update of updates) if (!updatesById.has(update.jobId!)) updatesById.set(update.jobId!, update);
 	for (const batch of latestBatches.values()) {
-		const members = batch.memberJobIds.map((jobId) => updates.find((update) => update.jobId === jobId));
+		const members = batch.memberJobIds.map((jobId) => updatesById.get(jobId));
 		if (members.some((member) => !member)) throw new ArchiveCorruptionError("Inbound batch member update is missing");
 		const first = members[0]!; const last = members.at(-1)!;
 		const text = batchPromptText(batch, members);
@@ -535,19 +537,28 @@ async function buildCandidates(records: readonly JournalRecord[], mediaEvents: r
 		logical.push({ jobId: item.itemId, text: renderWorkItemPrompt(item)+resultContext, legacyText: resultContext ? undefined : legacyWorkItemPrompt(item), timestamp: item.timestamp, updateId: null, item, order: position.get(record)! });
 	}
 	logical.sort((a, b) => a.order - b.order || a.jobId.localeCompare(b.jobId));
+	// Keep each job's records in journal order, including legacy entries.
+	const byJob = new Map<string, JournalRecord[]>();
+	for (const record of records) {
+		if (!("jobId" in record) || typeof record.jobId !== "string") continue;
+		const entries = byJob.get(record.jobId);
+		if (entries) entries.push(record);
+		else byJob.set(record.jobId, [record]);
+	}
 	for (const update of logical) {
 		const jobId = update.jobId;
-		const reply = [...records].reverse().find((record): record is Extract<JournalRecord, { type: "reply_ready" }> => record.type === "reply_ready" && record.jobId === jobId);
+		const history = byJob.get(jobId) ?? [];
+		const reply = history.findLast((record): record is Extract<JournalRecord, { type: "reply_ready" }> => record.type === "reply_ready" && record.jobId === jobId);
 		const addLocalResponse = () => {
 			if (!reply) return;
-			const sent = transport(records, jobId);
+			const sent = transport(history, jobId);
 			candidates.push({ jobId, direction: "out", identityKind: "telegram-job-local-response", messageId: `tgmsg:v1:telegram-job:${jobId}:local-response`, body: reply.text, role: "telegram-command", occurredAt: safeTimestamp(reply.timestamp ?? update.timestamp), observedAt: safeTimestamp(update.timestamp), updateId: update.updateId, telegramMessageIds: sent.telegramMessageIds, sessionId: null, sessionEntryId: null, sessionPath: null, sessionEntrySha256: null, sessionEntryLine: null, sessionEntryByteOffset: null, sessionEntryByteLength: null, transportCount: sent.transportCount, transportCompleteness: sent.transportCompleteness });
 		};
 		if (update.command) {
 			addLocalResponse();
 			continue;
 		}
-		const dispatched = [...records].reverse().find((record): record is Extract<JournalRecord, { type: "dispatched" }> => record.type === "dispatched" && record.jobId === jobId);
+		const dispatched = history.findLast((record): record is Extract<JournalRecord, { type: "dispatched" }> => record.type === "dispatched" && record.jobId === jobId);
 		if (!dispatched) continue;
 		if (dispatched.sessionId !== sessionId || !persisted) {
 			if (!update.item) deferred.push({ jobId, direction: "in", code: "PI_SESSION_NOT_SUPPLIED" });
@@ -584,10 +595,10 @@ async function buildCandidates(records: readonly JournalRecord[], mediaEvents: r
 		}
 		if (!reply) continue;
 		// The archive records what Telegram showed; a reply that posted nothing is not a message.
-		if (records.some((record) => record.type === "reply_sent" && record.jobId === jobId && "messageIds" in record && record.messageIds.length === 0)) continue;
+		if (history.some((record) => record.type === "reply_sent" && record.jobId === jobId && "messageIds" in record && record.messageIds.length === 0)) continue;
 		// Interruption/failure notices are transport-generated, not Pi text.
 		// task_output is delivery bookkeeping, not a change of provenance.
-		const beforeReply = records.slice(0, records.lastIndexOf(reply)).findLast((record) => "jobId" in record && record.jobId === jobId && record.type !== 'task_output');
+		const beforeReply = history.slice(0, history.lastIndexOf(reply)).findLast((record) => "jobId" in record && record.jobId === jobId && record.type !== 'task_output');
 		const generatedFailure = beforeReply?.type === "turn_failed" && reply.text === turnFailureNotice(beforeReply.code);
 		if (beforeReply?.type === "interrupted" || generatedFailure) {
 			addLocalResponse();
@@ -602,7 +613,7 @@ async function buildCandidates(records: readonly JournalRecord[], mediaEvents: r
 		}
 		const assistant = assistants[0]!; const storedAssistant = persisted!.entries.get(assistant.id);
 		if (!storedAssistant || messageText(storedAssistant.entry) !== messageText(assistant)) throw new ArchiveCorruptionError("Persisted Pi assistant entry disagrees with branch");
-		const sent = transport(records, jobId);
+		const sent = transport(history, jobId);
 		candidates.push({ jobId, direction: "out", identityKind: "pi-session-entry", messageId: `tgmsg:v1:pi:${sessionId}:${assistant.id}`, body: messageText(storedAssistant.entry)!, role: "assistant", occurredAt: safeTimestamp(assistant.timestamp), observedAt: safeTimestamp(reply.timestamp ?? update.timestamp), updateId: update.updateId, telegramMessageIds: sent.telegramMessageIds, sessionId, sessionEntryId: assistant.id, sessionPath: persisted.path, sessionEntrySha256: storedAssistant.sha256, sessionEntryLine: storedAssistant.line, sessionEntryByteOffset: storedAssistant.byteOffset, sessionEntryByteLength: storedAssistant.byteLength, transportCount: sent.transportCount, transportCompleteness: sent.transportCompleteness });
 	}
 	return { candidates, deferred };
@@ -924,8 +935,18 @@ export class TelegramMarkdownProjector {
 		await this.#reconcileMediaEvents(records, signal);
 		const mediaEvents = (await readMediaEvents(join(stateRoot, "media-events.jsonl"))).events;
 		const built = await buildCandidates(records, mediaEvents, session, sessionRoot);
+		const commits = new Map<string, JournalRecord[]>();
+		const deferred = new Map<string, JournalRecord[]>();
+		for (const record of records) {
+			if (record.type !== "projection_committed" && record.type !== "projection_deferred") continue;
+			const index = record.type === "projection_committed" ? commits : deferred;
+			const key = record.type === "projection_committed" ? record.messageId : record.jobId;
+			const entries = index.get(key);
+			if (entries) entries.push(record);
+			else index.set(key, [record]);
+		}
 		for (const item of built.deferred) {
-			if (!records.some((record) => record.type === "projection_deferred" && record.jobId === item.jobId && record.direction === item.direction && record.code === item.code)) await append({ type: "projection_deferred", ...item, timestamp: new Date().toISOString() });
+			if (!(deferred.get(item.jobId) ?? []).some((record) => record.type === "projection_deferred" && record.jobId === item.jobId && record.direction === item.direction && record.code === item.code)) await append({ type: "projection_deferred", ...item, timestamp: new Date().toISOString() });
 		}
 		const lockPath = join(stateRoot, "lock");
 		let lock: PollerLock;
@@ -960,7 +981,7 @@ export class TelegramMarkdownProjector {
 				if (previous && previous.metadataSha256 !== initial.metadataSha256) metadataRevision += 1;
 				const rendered = note(candidate, this.#rootId, predecessor, predecessorPath, contentRevision, metadataRevision);
 				if (previous && previous.contentSha256 === rendered.contentSha256 && previous.metadataSha256 === rendered.metadataSha256) {
-					const committed = records.some((record) => record.type === "projection_committed" && record.messageId === candidate.messageId && record.contentRevision === contentRevision && record.contentSha256 === rendered.contentSha256 && record.metadataRevision === metadataRevision && record.metadataSha256 === rendered.metadataSha256);
+					const committed = (commits.get(candidate.messageId) ?? []).some((record) => record.type === "projection_committed" && record.messageId === candidate.messageId && record.contentRevision === contentRevision && record.contentSha256 === rendered.contentSha256 && record.metadataRevision === metadataRevision && record.metadataSha256 === rendered.metadataSha256);
 					if (!committed) pendingCommits.push({ type: "projection_committed", jobId: candidate.jobId, direction: candidate.direction, messageId: candidate.messageId, contentRevision, contentSha256: rendered.contentSha256, metadataRevision, metadataSha256: rendered.metadataSha256, timestamp: new Date().toISOString() });
 					result.unchanged += 1;
 					continue;

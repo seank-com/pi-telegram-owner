@@ -80,6 +80,15 @@ export function mentionedAccounts(text: string): string[] {
 	return [...text.matchAll(/(?:^|[^\w@])@([A-Za-z][A-Za-z0-9_]{3,31})\b/g)].map((match) => match[1]!.toLowerCase());
 }
 
+export function groupMentionError(present: Iterable<string>, peers: readonly GroupAgentConfig[], recipients: readonly string[] = []): string | undefined {
+	const declared = new Set(recipients.map(account => account.toLowerCase()));
+	for (const account of present) {
+		if (peers.some(peer => peer.telegramAccount.toLowerCase() === account) && !declared.has(`@${account}`)) {
+			return `Mentioning @${account} requires kind request with @${account} in recipients; otherwise remove the mention.`;
+		}
+	}
+}
+
 /** Group chat behavior for one agent: publication, routing, membership and peer delivery. */
 export class GroupRuntime {
 	private readonly options: GroupRuntimeOptions;
@@ -688,7 +697,10 @@ export class GroupRuntime {
 			}
 			const request=await this.requestById(work.requestId);
 			if(!request||request.senderId!==this.self.id||work.requesterBotId!==this.self.id||work.recipientBotId!==message.senderId||!request.work.recipients.includes(message.senderId)||work.chainId!==request.work.chainId) return {status:400,body:{error:'Reply does not identify this sender recipient obligation'}};
-			if(this.records().some(r=>r.type==='group_requests_closed'&&r.requestIds?.includes(work.requestId))){await this.recordContext(message.messageId);return {status:202,body:{context:true}};}
+			if (this.records().some(r => (r.type === 'group_requests_closed' && r.requestIds?.includes(work.requestId)) ||
+				(r.type === 'retention_checkpoint' && r.closedRequests.includes(work.requestId)))){await this.recordContext(message.messageId);return {status:202,body:{context:true}};}
+			if (this.records().some(r => r.type === "retention_checkpoint" && r.resultIds.includes(messageId)))
+				return { status: 202, body: { duplicate: true } };
 			const bridge=this.options.bridge(), dep=bridge?.dependency(work.requestId);
 			if(dep){
 				const state=bridge!.taskState(dep.taskId);
@@ -891,12 +903,8 @@ export class GroupRuntime {
 	async sendWork(sendId:string,value:unknown):Promise<{kind:GroupSendInput['kind'];messageId:number;requestId?:string;chainId?:string;disposition?:string}>{
 		const input=parseGroupSend(value);
 		const present=new Set(mentionedAccounts(input.text));
-		const declared = new Set(input.kind === 'request' ? input.recipients.map(account => account.toLowerCase()) : []);
-		for (const account of present) {
-			if (this.agentByAccount(account) && !declared.has(`@${account}`)) {
-				throw new Error(`Mentioning @${account} requires kind request with @${account} in recipients; otherwise remove the mention.`);
-			}
-		}
+		const problem = groupMentionError(present, this.config.otherAgents, input.kind === 'request' ? input.recipients : []);
+		if (problem) throw new Error(problem);
 		const missing=input.kind==='request'?(input.recipients??[]).filter(account=>!present.has(account.slice(1).toLowerCase())):[];
 		const text=missing.length?`${missing.join(' ')}\n\n${input.text}`:input.text,replyToMessageId=input.replyToMessageId;
 		const active=this.options.bridge()?.activeJob;
