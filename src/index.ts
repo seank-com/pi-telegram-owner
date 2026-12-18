@@ -36,7 +36,7 @@ import { readSavedSelection } from "./preferences.ts";
 import { applySavedSelection, savedSelectionForJob } from "./selection.ts";
 import { GroupSendParameters } from './work.ts';
 import { GroupJournal, type GroupJournalOptions } from "./group-journal.ts";
-import { GroupRuntime, type GroupRuntimeOptions, type GroupTelegramApi } from "./group-runtime.ts";
+import { GroupRuntime, groupMentionError, mentionedAccounts, type GroupRuntimeOptions, type GroupTelegramApi } from "./group-runtime.ts";
 import { GROUP_RECALL_TOOL, GROUP_TIMELINE_TOOL, registerGroupRecallTool, registerGroupTimelineTool } from "./group-tools.ts";
 import { registerTelegramRecallTool } from "./recall.ts";
 import { registerTelegramTimelineTool } from "./timeline.ts";
@@ -181,6 +181,7 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 		let markdownWorker: Promise<void> | undefined;
 		let workPending = false;
 		let workScheduled = false;
+		let maintenanceTimer: ReturnType<typeof setInterval> | undefined;
 		let quietTimer: ReturnType<typeof setTimeout> | undefined;
 		let projectionRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 		let projectionRefreshPending = false;
@@ -878,12 +879,21 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 			}
 		};
 
-		/** Idle for elections: nothing running, queued, being collected in the quiet window, or awaiting delivery. */
-		const electionIdle = (): boolean => {
-			if (!bridge || !currentContext || compacting || switching || !currentContext.isIdle()) return false;
-			const queued = bridge.queueDepthByTier;
-			return !bridge.activeJob && queued.owner + queued.peer === 0 && bridge.nextBatchReadyDelayMs === undefined && bridge.pendingReplyCount === 0;
+		/** Common readiness for endpoint status, group elections and journal maintenance. */
+		const idleBridge = (): TelegramOwnerBridge | undefined => {
+			if (!bridge || bridge.activeJob || compacting || switching || !currentContext?.isIdle()) return;
+			return bridge;
 		};
+
+		const electionIdle = (): boolean => {
+			const owner = idleBridge();
+			if (!owner) return false;
+			const queued = owner.queueDepthByTier;
+			return queued.owner + queued.peer === 0 && owner.nextBatchReadyDelayMs === undefined && owner.pendingReplyCount === 0;
+		};
+
+		// Maintenance can expire stale queue entries and preserves pending deliveries.
+		const maintenanceBridge = () => workScheduled || markdownWorker ? undefined : idleBridge();
 
 		const isBusy = (): boolean => !electionIdle();
 
@@ -1280,6 +1290,7 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 			selectors?.invalidate();
 			integration.start();
 			updateRecall();
+			if (maintenanceTimer) clearInterval(maintenanceTimer);
 			generation += 1;
 			workPending = false;
 			phaseNotice?.clock.stop();
@@ -1323,7 +1334,9 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 					runtimeDependencies.journal,
 					runtimeDependencies.ownerUserId,
 					runtimeDependencies.privateChatId,
-					{ formattedDelivery: runtimeDependencies.formattedDelivery, inboundQuietWindowMs: runtimeDependencies.inboundQuietWindowMs ?? (options.dependencies ? 0 : undefined), groupChatId: runtimeDependencies.groupChat?.config.chatId },
+					{ formattedDelivery: runtimeDependencies.formattedDelivery, inboundQuietWindowMs: runtimeDependencies.inboundQuietWindowMs ?? (options.dependencies ? 0 : undefined), groupChatId: runtimeDependencies.groupChat?.config.chatId,
+						groupReplyError: text => groupMentionError(mentionedAccounts(text), runtimeDependencies?.groupChat?.config.otherAgents ?? []),
+					},
 				);
 				typing = runtimeDependencies.sendTyping
 					? new TelegramTypingActivity(runtimeDependencies.sendTyping, (error) => {
@@ -1332,6 +1345,7 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 					})
 					: undefined;
 				const recovered = await bridge.initialize();
+				if (runtimeDependencies.journal instanceof JsonlJournal) await bridge.compact();
 				const selectorBridge = bridge;
 
 				selectors = new LocalSelectors({
@@ -1399,6 +1413,17 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 					recovered.cursor,
 				);
 				await startGroup(runtimeDependencies, ownGeneration);
+				if (runtimeDependencies.journal instanceof JsonlJournal) {
+					maintenanceTimer = setInterval(() => {
+						if (generation !== ownGeneration || !maintenanceBridge()) return;
+						void serialized(async () => {
+							if (generation !== ownGeneration) return;
+							const owner = maintenanceBridge();
+							if (owner && await owner.compact()) await cleanupFinishedActivities();
+						}).catch(error => noteError(error));
+					}, 60 * 60 * 1000);
+					maintenanceTimer.unref?.();
+				}
 				if (runtimeDependencies.queuePort !== undefined) {
 					lastEndpointError = undefined;
 					try {
@@ -1416,6 +1441,7 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 					scheduleQuietDispatch(ctx);
 				});
 			} catch (error) {
+				if (maintenanceTimer) clearInterval(maintenanceTimer);
 				noteError(error);
 				await stopEndpoint().catch((endpointError) => noteError(endpointError));
 				cancelSelectorAnswers();
@@ -1530,6 +1556,7 @@ export function createTelegramOwnerExtension(options: ExtensionOptions = {}) {
 			connection = { phase: "stopping" };
 			integration.stop();
 			pi.setActiveTools?.((pi.getActiveTools?.() ?? []).filter(name => name !== "telegram_recall"));
+			if (maintenanceTimer) clearInterval(maintenanceTimer);
 			generation += 1;
 			workPending = false;
 			selectors?.invalidate();

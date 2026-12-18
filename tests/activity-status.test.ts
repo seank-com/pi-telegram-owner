@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { TELEGRAM_OWNER_COMMANDS } from "../src/commands.ts";
 import {
 	MemoryJournal,
 	TelegramOwnerBridge,
@@ -29,6 +30,39 @@ test("an owner message sets only the owner timestamp", async () => {
 	await bridge.initialize();
 	await bridge.ingestBatch([ownerText(1, "still here", NOW / 1000)]);
 	assert.deepEqual(bridge.ownerActivity, { lastOwnerMessageAt: new Date(NOW).toISOString(), lastAgentMessageAt: null });
+});
+
+test("commands do not set either conversation timestamp", async () => {
+	const commands = [...TELEGRAM_OWNER_COMMANDS.map((command) => `/${command.name}`), "/model", "/thinking", "/future"];
+	const bridge = new TelegramOwnerBridge(new MemoryJournal(), OWNER, CHAT, { inboundQuietWindowMs: 0, now: () => NOW });
+	await bridge.initialize();
+	const local = new Set(["/model", "/thinking"]);
+	await bridge.ingestBatch(commands.map((text, index) => ownerText(index + 1, text, NOW / 1000 + index)), async (update) => local.has(update.message?.text ?? ""));
+	assert.deepEqual(bridge.ownerActivity, NONE);
+	const sent = new Date(NOW).toISOString();
+	const records: JournalRecord[] = [
+		{ type: "update", schemaVersion: 2, updateId: 30, disposition: "accepted", timestamp: sent, jobId: "cmd", chatId: CHAT, telegramDate: NOW / 1000, text: "/status", command: "status" },
+		{ type: "reply_chunk_sent", jobId: "cmd", index: 0, messageId: "8", format: "plain", timestamp: sent },
+		{ type: "reply_sent", jobId: "cmd", messageIds: ["8"], timestamp: sent },
+		{ type: "activity_started", jobId: "compact-notice", messageId: "11", destination: "private" },
+		{ type: "activity_started", jobId: "intent", messageId: "12", destination: "private" },
+	];
+	assert.deepEqual(privateOwnerActivity(records, CHAT), NONE);
+	await bridge.ingestBatch([ownerText(40, "still here", NOW / 1000 + 40)]);
+	assert.deepEqual(bridge.ownerActivity, { lastOwnerMessageAt: new Date(NOW + 40_000).toISOString(), lastAgentMessageAt: null });
+});
+
+test("a conversational reply still counts after command and activity traffic", () => {
+	const asked = new Date(NOW - 22 * 60 * 1000).toISOString();
+	const replied = new Date(NOW).toISOString();
+	const records: JournalRecord[] = [
+		{ type: "update", schemaVersion: 2, updateId: 1, disposition: "accepted", timestamp: asked, jobId: "talk", chatId: CHAT, telegramDate: (NOW - 22 * 60 * 1000) / 1000, text: "still here" },
+		{ type: "activity_started", jobId: "talk", messageId: "2", destination: "private" },
+		{ type: "update", schemaVersion: 2, updateId: 3, disposition: "accepted", timestamp: asked, jobId: "cmd", chatId: CHAT, text: "/new", command: "new" },
+		{ type: "reply_sent", jobId: "cmd", messageIds: ["4"], timestamp: replied },
+		{ type: "reply_chunk_sent", jobId: "talk", index: 0, messageId: "5", format: "plain", timestamp: replied },
+	];
+	assert.deepEqual(privateOwnerActivity(records, CHAT), { lastOwnerMessageAt: asked, lastAgentMessageAt: replied });
 });
 
 test("group traffic and an unsent reply do not set either timestamp", () => {

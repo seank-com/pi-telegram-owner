@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { MemoryJournal, type TelegramUpdate, type TelegramMessage } from "../src/core.ts";
+import { MemoryJournal, TelegramOwnerBridge, type TelegramUpdate, type TelegramMessage } from "../src/core.ts";
 import { GroupJournal } from "../src/group-journal.ts";
 import type { GroupTelegramApi, WakeResult } from "../src/group-runtime.ts";
 import { createTelegramOwnerExtension } from "../src/index.ts";
@@ -446,13 +446,13 @@ test("an answer to a request made for the owner's group message returns there an
 	await agents.a.finishTurn("Mine: reviewing the build. Asked Agent B.");
 	await waitFor(() => agents.b.prompts.length === 1);
 	assert.match(agents.b.prompts[0]!, /This replies to the owner's message 60: @example_agent_a_bot I need everyone's status/);
-	await agents.b.runTurn("Mine: idle. @example_agent_a_bot thanks!");
+	await agents.b.runTurn("Mine: idle. Thanks!");
 	await waitFor(() => agents.a.prompts.length === 2);
 	assert.match(agents.a.prompts[1]!, /Your final reply goes to the group chat, as a reply to message 60./);
 	await agents.a.runTurn("Both statuses are in.");
 	await waitFor(() => agents.a.api.sent.some((message) => message.text === "Both statuses are in." && message.replyTo === 60));
 	await new Promise((resolve) => setTimeout(resolve, 50));
-	assert.equal(agents.b.prompts.length, 1, "neither the answer's mention nor the final summary wakes the other agent");
+	assert.equal(agents.b.prompts.length, 1, "neither the answer nor the final summary wakes the other agent");
 	assert.equal((await shared.timeline({ chatId: GROUP, limit: 1 }))[0]!.posting?.kind, "answer");
 });
 
@@ -957,7 +957,7 @@ test('terminal Reply, informational acknowledgment and substantive late correcti
  const {agents,shared}=await twoAgents(t);await verified(agents);
  const req=await workSend(agents.a,'initial-report',{kind:'request',text:'Report the result',recipients:['@example_agent_b_bot']});
  await waitFor(()=>agents.b.prompts.length===1);await agents.b.runTurn('Result confirmed.');await waitFor(()=>agents.a.prompts.length===1);
- assert.match(agents.a.prompts[0]!,/Information only/);await agents.a.runTurn('Acknowledged @example_agent_b_bot.');await publications(agents.a);
+ assert.match(agents.a.prompts[0]!,/Information only/);await agents.a.runTurn('Acknowledged.');await publications(agents.a);
  assert.equal(agents.b.prompts.length,1);
  await workSend(agents.b,'late-correction',{kind:'reply',requestId:req.details.requestId,text:'Correction: the result changed.'});
  await waitFor(()=>agents.a.prompts.length===2);assert.match(agents.a.prompts[1]!,/Information only/);await agents.a.runTurn('');
@@ -1116,4 +1116,62 @@ test('accepted terminal Reply with interrupted local completion does not publish
  await workSend(agents.b,'terminal-before-local-completion',{kind:'reply',requestId:req.details.requestId,text:'Completed result'});agents.b.journal.append=append;await agents.b.finishTurn('');
  await waitFor(()=>agents.b.journal.records.some(r=>r.type==='group_post_recorded'&&r.postId==='tool:terminal-before-local-completion'));
  assert.equal((await shared.timeline({chatId:GROUP,limit:20})).filter(m=>m.work?.kind==='reply'&&m.work.requestId===req.details.requestId).length,1);
+});
+
+test("2225: a final group answer cannot address a configured peer without a Request", { timeout: 10000 }, async (t) => {
+	const { agents, shared } = await twoAgents(t);
+	await waitFor(() => agents.a.status().includes("group=verified") && agents.b.status().includes("group=verified"));
+	const question = "@example_agent_a_bot report status";
+	const ask = (id: number) => agents.a.batch([ownerGroupMessage(id, question, { entities: [mention(question, AGENTS.a.username)] })]);
+	await ask(2224);
+	await waitFor(() => agents.a.prompts.length === 1);
+	const answer = "Build complete. @Example_Agent_B_Bot please answer.";
+	await agents.a.runTurn(answer);
+	assert.equal(agents.a.api.sent.some(message => message.text.includes("Build complete")), false);
+	assert.ok(agents.a.journal.records.some(record => record.type === "turn_failed" && record.detail?.includes("Mentioning @example_agent_b_bot requires kind request")));
+	assert.equal(agents.a.journal.records.some(record => record.type === "group_post_recorded"), false);
+	await ask(2226);
+	await waitFor(() => agents.a.prompts.length === 2);
+	await agents.a.runTurn("No further action.");
+	await waitFor(() => agents.a.journal.records.some(record => record.type === "group_post_recorded"));
+	const posts = (await shared.timeline({ chatId: GROUP, limit: 10 })).filter(message => message.senderKind === "agent");
+	assert.deepEqual(posts.map(post => post.text), ["No further action."]);
+	assert.equal(agents.b.prompts.length, 0);
+	assert.equal(agents.a.privateReplies.includes(answer), false);
+});
+
+test("a private owner answer may name a configured peer", { timeout: 10000 }, async (t) => {
+	const { agents } = await twoAgents(t);
+	await verified(agents);
+	await agents.a.batch([ownerPrivate("a", 2227, "Who checked the build?")]);
+	await waitFor(() => agents.a.prompts.length === 1);
+	const answer = "@example_agent_b_bot checked it.";
+	await agents.a.runTurn(answer);
+	assert.ok(agents.a.privateReplies.includes(answer));
+	assert.equal(agents.b.prompts.length, 0);
+});
+
+test("late sister reply after retention is group history only across restart", { timeout: 10000 }, async t => {
+	const { agents, shared } = await twoAgents(t);
+	await verified(agents);
+	const { a, b } = agents;
+	await a.batch([ownerPrivate("a", 325, "Ask B to check.")]);
+	await waitFor(() => a.prompts.length === 1);
+	await a.startTurn();
+	const request = await workSend(a, "expiry", { kind: "request", recipients: ["@example_agent_b_bot"], text: "Check status." });
+	await a.finishTurn("Waiting for B.");
+	await waitFor(() => b.prompts.length === 1);
+	await a.emit("session_shutdown", { reason: "exit" });
+	const maintenance = new TelegramOwnerBridge(a.journal, OWNER, AGENTS.a.privateChat, { now: () => Date.now() + 86400001 });
+	await maintenance.initialize();
+	assert.equal(await maintenance.compact(), true);
+	assert.ok(a.journal.records.some(r => r.type === "retention_checkpoint" && r.closedRequests.includes(request.details.requestId)));
+	await a.emit("session_start", { reason: "startup" });
+	await verified(agents);
+	await b.runTurn("The check finished late.");
+	await waitFor(() => b.journal.records.some(r => r.type === "group_wake_done" && r.outcome === "accepted"));
+	const post = (await shared.timeline({ chatId: GROUP, limit: 10 })).at(-1)!;
+	assert.equal(post.text, "The check finished late.");
+	assert.ok(a.journal.records.some(r => r.type === "group_context_recorded" && r.messageId === post.messageId));
+	assert.equal(a.prompts.length, 1);
 });

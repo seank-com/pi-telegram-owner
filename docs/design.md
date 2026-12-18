@@ -7,8 +7,9 @@ work through its queue endpoint; see [Group chat](#group-chat) and
 classifies every update before advancing its cursor, serializes work and records
 outcomes in its forward-only JSONL journal. Restart recovery reconciles accepted
 input, dispatched jobs, replies, commands, photos and transient activity without
-resending uncertain outcomes. Source evidence is retained. Work lifecycle
-transitions append records without rewriting messages, journal history or cursors.
+resending uncertain outcomes. Work transitions append records. Private
+operational retention checkpoints retired work without changing conversation
+history or moving the poll cursor backward.
 
 ## Module map
 
@@ -25,6 +26,7 @@ Pi lifecycle hooks. The major responsibilities are:
 | [`commands.ts`](../src/commands.ts), [`selectors.ts`](../src/selectors.ts) | Own shared menu/help metadata, parse ordinary commands and implement local model/thinking pickers without model turns. `index.ts` executes ordinary commands. |
 | [`preferences.ts`](../src/preferences.ts) | Merge the current model/thinking defaults into Pi's public project settings file and publish the replacement atomically. |
 | [`group-runtime.ts`](../src/group-runtime.ts), [`endpoint.ts`](../src/endpoint.ts), [`group-tools.ts`](../src/group-tools.ts) | Coordinate group membership, routing, elections and peer delivery; accept local work and expose group tools. |
+| [`retention.ts`](../src/retention.ts) | Plan private operational expiry and atomically replace the journal with one rollback copy. |
 | [`group-journal.ts`](../src/group-journal.ts) | Own the shared group's locked event log and canonical Markdown projection. |
 | [`markdown-projector.ts`](../src/markdown-projector.ts), [`importer.ts`](../src/importer.ts), `src/cli/` | Publish and validate private conversation notes/media, read their timeline and import reviewed Telegram Desktop exports. |
 | [`datastore.ts`](../src/datastore.ts), [`recall.ts`](../src/recall.ts), [`timeline.ts`](../src/timeline.ts) | Consume the public datastore contract for recall/refresh and expose direct canonical-history reads. |
@@ -37,6 +39,40 @@ messages and work metadata; its Markdown is the searchable projection. Pi owns
 its session and model state. Datastore owns its derived indexes. Recovery uses
 these distinct authorities rather than treating any one of them as a substitute
 for the others.
+
+### Private operational journal retention
+
+The bridge checks the private transport journal at startup before polling and
+hourly thereafter. The hourly check, endpoint status and group elections all
+require an idle Pi session with no active Telegram job, context compaction or
+session switch. The endpoint and elections also check queued work, fragment
+collection and pending replies. Maintenance can expire old queued work while
+preserving pending deliveries and recent fragments. It waits for scheduled
+Telegram work and Markdown writes to finish by skipping that hourly check.
+It rechecks readiness when the serialized operation begins.
+
+After 24 hours without progress, the bridge retires completed work and expires
+queued instructions, commands and waiting tasks. A continuation, dependency,
+result or delivery advances the clock for the whole task. Repeated projection
+diagnostics do not. The bridge keeps a batch with its members. It leaves
+undelivered replies, unresolved accepted sends and their recovery evidence
+intact. A late answer to an expired request remains in the shared conversation
+without starting a turn.
+
+The checkpoint preserves the poll cursor, private recency, duplicate identities
+and expired request identities. Open activity cleanup, media evidence, explicit
+group send plans, selector state and outstanding publication evidence can live
+longer than 24 hours. The limit applies to operational work, not file size.
+The bridge never rotates the shared group journal, Markdown, attachments or
+Pi sessions. A Telegram export restores conversation history only.
+
+Under the existing single writer lock the bridge serializes replacement with
+admission and appends. It validates the new recovery state before replacing
+state.jsonl. The original remains authoritative until atomic rename. One
+state.jsonl.previous file holds the prior snapshot. It can contain private
+text. Never automatically replay that copy because deliveries may have
+succeeded since the snapshot. Use a checkpoint-aware reader after migration.
+Do not downgrade a running instance to a version that ignores checkpoints.
 
 ## Main flows
 
@@ -702,7 +738,7 @@ sending; unknown recipients and attempts to answer another agent's obligation
 fail before publication. New Request bodies prepend any missing recipient
 @mentions, preserving existing case-insensitive mentions and the supplied text.
 Both the send plan and published group text include those mentions. Routing
-uses explicit recipient metadata. Before publication, the group send tool rejects a configured sister's @mention unless the message is a Request and lists her as a recipient. It does not convert Replies or Notifies into Requests. Untagged Replies and Notifies and owner chat are unchanged. Approved by Sean as conveyed in group message 2026; the group chat fixtures verify rejection without publication and valid Request routing.
+uses explicit recipient metadata. Before publication, the group send tool rejects a configured sister's @mention unless the message is a Request and lists her as a recipient. Final group answers have no request recipients. The bridge checks their full authored text before sending the first chunk, including on retry. A configured sister's @mention fails the answer with GROUP_MENTION and an empty delivery receipt. No group post is created. Use telegram_group_send with an explicit Request to ask a sister to act. The bridge does not convert Replies or Notifies into Requests. Untagged Replies and Notifies and owner chat are unchanged. Approved by Sean as conveyed in group message 2026; the group chat fixtures verify rejection without publication and valid Request routing.
 Recovery of an already accepted historical send never republishes it just to
 add a mention.
 
@@ -1015,17 +1051,24 @@ the private chat while delivery keeps retrying.
   a window supplies its own. No message text is included. This is not a busy
   flag and not a mail schedule.
 
-  `lastOwnerMessageAt` is the latest accepted update in the configured private
-  chat. When that update has a Telegram message date, the timestamp is that
-  date; otherwise it is the journal time. A queue instruction is not an owner
+  `lastOwnerMessageAt` is the latest accepted conversational update in the
+  configured private chat. A command does not count. That includes every
+  current ordinary command, `/model`, `/thinking`, an unknown slash command,
+  and a command added later: ordinary and unknown commands are accepted with
+  a command field, and local selectors are journaled as local. When the
+  counted update has a Telegram message date, the timestamp is that date;
+  otherwise it is the journal time. A queue instruction is not an owner
   message. Group messages do not count.
 
-  `lastAgentMessageAt` is the latest private reply Telegram accepted, including
-  one chunk of a split reply and a plain send. The job is a private-chat update
-  or a work item whose reply destination is private. A reply that produced no
-  message ID does not count, and neither does a group reply or peer traffic.
-  The timestamp is the time that send was recorded. An accepted private send
-  with no counted owner message sets only `lastAgentMessageAt`.
+  `lastAgentMessageAt` is the latest private conversational reply Telegram
+  accepted, including one chunk of a split reply and a plain send. The job is
+  an accepted private conversational update, its inbound batch, or a work item
+  whose reply destination is private. A command reply does not count. An
+  automatic compaction notice and an ephemeral activity or tool-intent message
+  are not replies and do not count. A reply that produced no message ID does
+  not count, and neither does a group reply or peer traffic. The timestamp is
+  the time that send was recorded. A conversational private send with no
+  counted owner message sets only `lastAgentMessageAt`.
 
   If this handler answers while the transport bridge is absent, both fields are
   null. Two nulls do not prove that transport is healthy.
